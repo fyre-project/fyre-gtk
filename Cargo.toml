@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fyre-bridge",
+    "crates/fyre-gtk",
+    "crates/fyre-location",
+    "crates/fyre-motion",
+    "crates/fyre-notifications",
+    "crates/fyre-showcase-kit",
+    "crates/fyre-showcase-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Fyre Contributors"]
+rust-version = "1.85"
+
+[workspace.dependencies]
+gtk4 = { version = "0.10.3", features = ["v4_14"] }
+libadwaita = { version = "0.8.1", features = ["v1_6"] }
+fyre-bridge = { path = "crates/fyre-bridge" }
+fyre-gtk = { path = "crates/fyre-gtk" }
+fyre-showcase-kit = { path = "crates/fyre-showcase-kit" }

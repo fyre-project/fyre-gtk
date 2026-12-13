@@ -1,0 +1,11 @@
+[package]
+name = "fyre-showcase-kit"
+description = "Layer 4 16-route interactive VML 2.0 + VSS 1.0 showcase kit and 3-tab Source Inspector for Fyre GTK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+fyre-bridge.workspace = true
+fyre-gtk.workspace = true

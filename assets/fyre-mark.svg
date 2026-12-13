@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Fyre">
+  <defs>
+    <!-- Layer 1 (Back): Crimson-rose faceted crown -->
+    <linearGradient id="fyre-back" x1="256" y1="444" x2="256" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9E123F"/>
+      <stop offset="52%" stop-color="#D9264E"/>
+      <stop offset="100%" stop-color="#F5476B"/>
+    </linearGradient>
+
+    <!-- Layer 2 (Middle): Translucent vivid orange-coral rising UI plane -->
+    <linearGradient id="fyre-mid" x1="256" y1="422" x2="262" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E52E42" stop-opacity="0.93"/>
+      <stop offset="48%" stop-color="#FF5A1F" stop-opacity="0.91"/>
+      <stop offset="100%" stop-color="#FFA326" stop-opacity="0.95"/>
+    </linearGradient>
+
+    <!-- Layer 2 specular facet sheen -->
+    <linearGradient id="fyre-mid-sheen" x1="210" y1="90" x2="310" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF2CC" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#FFB703" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FF5A1F" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- Layer 3 (Front): Luminous golden-amber inner spark facet -->
+    <linearGradient id="fyre-front" x1="256" y1="394" x2="256" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A00"/>
+      <stop offset="54%" stop-color="#FFB703"/>
+      <stop offset="100%" stop-color="#FFF2B2"/>
+    </linearGradient>
+
+    <!-- Glass edge bevel strokes -->
+    <linearGradient id="fyre-edge-back" x1="256" y1="170" x2="256" y2="444" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8DA6" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#7C0B30" stop-opacity="0.22"/>
+    </linearGradient>
+
+    <linearGradient id="fyre-edge-mid" x1="256" y1="70" x2="256" y2="422" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFEBB8" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FF5A1F" stop-opacity="0.20"/>
+    </linearGradient>
+
+    <linearGradient id="fyre-edge-front" x1="256" y1="196" x2="256" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF9DF" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#FF8A00" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <filter id="fyre-plane-shadow" x="-16%" y="-16%" width="132%" height="132%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#1A020B" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+
+  <!-- Layer 1: Symmetric Crimson Faceted Crown Plane -->
+  <path
+    d="M 256 444
+       L 144 394
+       C 136 390, 130 382, 127 373
+       L 104 286
+       C 101 277, 103 268, 107 260
+       L 156 174
+       C 161 166, 173 166, 178 174
+       L 256 294
+       L 334 174
+       C 339 166, 351 166, 356 174
+       L 405 260
+       C 409 268, 411 277, 408 286
+       L 385 373
+       C 382 382, 376 390, 368 394
+       Z"
+    fill="url(#fyre-back)"
+    stroke="url(#fyre-edge-back)"
+    stroke-width="2.5"
+    stroke-linejoin="round"
+  />
+
+  <!-- Layer 2: Translucent Sculpted Coral-Orange Flame Plane -->
+  <g filter="url(#fyre-plane-shadow)">
+    <path
+      d="M 256 422
+         L 166 373
+         C 159 369, 154 362, 152 354
+         L 140 288
+         C 138 278, 140 268, 146 260
+         L 215 162
+         L 234 78
+         C 236 68, 249 65, 255 73
+         L 323 150
+         C 328 156, 332 163, 334 171
+         L 370 274
+         C 373 283, 372 293, 368 302
+         L 356 354
+         C 354 362, 349 369, 342 373
+         Z"
+      fill="url(#fyre-mid)"
+      stroke="url(#fyre-edge-mid)"
+      stroke-width="3"
+      stroke-linejoin="round"
+    />
+    <!-- Subtle upper-left faceted glass reflection -->
+    <path
+      d="M 244 82 L 319 154 L 256 268 L 154 276 L 218 166 Z"
+      fill="url(#fyre-mid-sheen)"
+    />
+  </g>
+
+  <!-- Layer 3: Luminous Floating Golden-Amber Inner Spark Facet -->
+  <path
+    d="M 256 394
+       L 197 355
+       C 191 351, 188 343, 189 336
+       L 197 286
+       C 198 279, 201 272, 205 266
+       L 254 200
+       C 259 193, 270 196, 271 204
+       L 283 251
+       L 313 284
+       C 319 290, 322 299, 321 308
+       L 315 343
+       C 314 350, 310 356, 304 360
+       Z"
+    fill="url(#fyre-front)"
+    stroke="url(#fyre-edge-front)"
+    stroke-width="3"
+    stroke-linejoin="round"
+    filter="url(#fyre-plane-shadow)"
+  />
+</svg>

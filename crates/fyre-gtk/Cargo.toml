@@ -1,0 +1,16 @@
+[package]
+name = "fyre-gtk"
+description = "Layer 2 Native GTK 4 + Libadwaita runtime for Fyre VML 2.0 (text/gtk+vml) and VSS 1.0 (text/gtk+vss)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+fyre-bridge.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true
+
+[[test]]
+name = "gtk_widget_reconciler"
+harness = false

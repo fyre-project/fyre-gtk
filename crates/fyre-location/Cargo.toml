@@ -1,0 +1,10 @@
+[package]
+name = "fyre-location"
+description = "Layer 3 opt-in privacy-isolated fyre.geolocation capability for Fyre GTK (GeoClue2 / injectable)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+fyre-bridge.workspace = true
