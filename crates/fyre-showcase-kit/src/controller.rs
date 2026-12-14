@@ -3,16 +3,18 @@
 //! and headless zero-diagnostic verification (`--check`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreClientProfile, FyreDiagnostic, FyreDiagnosticSeverity, FyreDialogKind,
-    FyreHost, FyreInputEvent, FyreNodeId, FyrePresentationHint, FyreRouteResponse, FyreTabId,
-    LocalVmlMockHost, RenderOp, VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE,
+    FYRE_DIALECT, FyreClientProfile, FyreColorScheme, FyreDiagnostic, FyreDiagnosticSeverity,
+    FyreDialogKind, FyreDialogResponse, FyreHost, FyreInputEvent, FyreNodeId, FyrePresentationHint,
+    FyreRouteResponse, FyreTabId, FyreViewportMetrics, LocalVmlMockHost, RenderOp,
+    VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE,
 };
 use fyre_gtk::{
-    FetchedResource, FyreEngine, FyreFontResourceFetcher, FyreGtkReconciler, GtkReconcilerEvent,
+    FetchedResource, FyreEngine, FyreFontResourceFetcher, FyreGtkReconciler,
+    FyreImageResourceFetcher, GtkReconcilerEvent,
 };
 
 use crate::fixtures;
@@ -40,7 +42,9 @@ pub struct ShowcaseController {
     inspector_tab: InspectorTab,
     counter: Arc<AtomicI64>,
     button_clicks: Arc<AtomicU32>,
-    last_bench_us: u128,
+    last_bench_us: Arc<AtomicU64>,
+    pending_async_images: Vec<FyreNodeId>,
+    last_toast: Option<String>,
 }
 
 impl ShowcaseController {
@@ -55,6 +59,7 @@ impl ShowcaseController {
 
         let counter = Arc::new(AtomicI64::new(0));
         let button_clicks = Arc::new(AtomicU32::new(0));
+        let last_bench_us = Arc::new(AtomicU64::new(0));
 
         // 01. /counter (dynamic so it reflects latest count on reload)
         {
@@ -97,17 +102,26 @@ impl ShowcaseController {
         host.mark_cached_route("/lifecycle", fixtures::route_lifecycle());
         host.mark_cached_route("/counter", fixtures::route_counter(0));
         host.register_static_route("/resiliency", fixtures::route_resiliency());
-        host.register_static_route("/benchmark", fixtures::route_benchmark(0));
+        {
+            let bench_us = Arc::clone(&last_bench_us);
+            host.register_route("/benchmark", move |_, _| {
+                FyreRouteResponse::vml(fixtures::route_benchmark(u128::from(
+                    bench_us.load(Ordering::SeqCst),
+                )))
+            });
+        }
 
         let mut engine = FyreEngine::new(host);
 
-        // Provide an embedded valid SFNT fixture for `/typography`'s `<FontFace>` demo.
+        // Provide a valid minimal TrueType SFNT font fixture for `/typography`'s `<FontFace>` demo.
         struct ShowcaseFontFetcher;
         impl FyreFontResourceFetcher for ShowcaseFontFetcher {
             fn fetch_font_data(&self, url: &str, max_bytes: usize) -> Result<FetchedResource, String> {
                 if url == "https://fonts.fyre.local/fyre-display.ttf" {
-                    let mut sfnt = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10];
-                    sfnt.resize(128.min(max_bytes), 0);
+                    let sfnt = fixtures::demo_sfnt_font_bytes();
+                    if sfnt.len() > max_bytes {
+                        return Err("font exceeds max_bytes".to_owned());
+                    }
                     Ok(FetchedResource {
                         data: sfnt,
                         mime_type: Some("font/ttf".to_owned()),
@@ -119,7 +133,38 @@ impl ShowcaseController {
                 }
             }
         }
+        let font_cache_dir = std::env::temp_dir().join("fyre-gtk-showcase-fonts");
+        engine.font_registry().set_cache_dir(Some(font_cache_dir));
+        engine.font_registry().set_fontconfig_hook(Arc::new(|path, _family| {
+            if path.is_file() {
+                Ok(())
+            } else {
+                Err(format!("cached SFNT missing at {}", path.display()))
+            }
+        }));
         engine.font_registry().set_fetcher(Arc::new(ShowcaseFontFetcher));
+
+        // Provide a real embedded RGBA PNG fetcher for `/media`'s `<AsyncImage>` demo.
+        struct ShowcaseImageFetcher;
+        impl FyreImageResourceFetcher for ShowcaseImageFetcher {
+            fn fetch_image_data(&self, url: &str, max_bytes: usize) -> Result<FetchedResource, String> {
+                if url == "https://cdn.fyre.local/demo-banner.png" {
+                    let png = fixtures::demo_banner_png_bytes();
+                    if png.len() > max_bytes {
+                        return Err("image exceeds max_bytes".to_owned());
+                    }
+                    Ok(FetchedResource {
+                        data: png,
+                        mime_type: Some("image/png".to_owned()),
+                        status_code: Some(200),
+                        etag: Some("\"demo-banner-v1\"".to_owned()),
+                    })
+                } else {
+                    Err(format!("unknown showcase image URL '{url}'"))
+                }
+            }
+        }
+        engine.image_loader().set_fetcher(Arc::new(ShowcaseImageFetcher));
 
         // Register a throwing custom view used strictly by `/resiliency` (`FYRE-VIEW-001`)
         let _ = engine.register_throwing_view(
@@ -146,10 +191,82 @@ impl ShowcaseController {
             inspector_tab: InspectorTab::Vml,
             counter,
             button_clicks,
-            last_bench_us: 0,
+            last_bench_us,
+            pending_async_images: Vec::new(),
+            last_toast: None,
         };
         ctrl.refresh_source_snapshot();
         ctrl
+    }
+
+    #[must_use]
+    pub fn last_bench_us(&self) -> u128 {
+        u128::from(self.last_bench_us.load(Ordering::SeqCst))
+    }
+
+    pub fn take_toast(&mut self) -> Option<String> {
+        self.last_toast.take()
+    }
+
+    /// Responds to an active FIFO dialog (`Alert`, `Confirm`, `Prompt`) and records user feedback.
+    pub fn respond_dialog(&mut self, request_id: u64, response: FyreDialogResponse) -> bool {
+        let feedback = match &response {
+            FyreDialogResponse::Accepted(Some(text)) => format!("Prompt submitted: \"{text}\""),
+            FyreDialogResponse::Accepted(None) => "Dialog confirmed".to_owned(),
+            FyreDialogResponse::Dismissed => "Dialog cancelled".to_owned(),
+        };
+        let ok = self.engine.respond_dialog(self.tab_id, request_id, response);
+        if ok {
+            self.last_toast = Some(feedback);
+        }
+        ok
+    }
+
+    /// Dismisses an active `Sheet` or `FullScreenCover` modal and syncs route state back.
+    pub fn dismiss_modal(&mut self) -> bool {
+        let ok = self.engine.go_back(self.tab_id);
+        self.sync_active_route_from_nav();
+        self.refresh_source_snapshot();
+        ok
+    }
+
+    /// Updates live viewport metrics and `FyreClientProfile` dimensions/scale on window resize.
+    pub fn update_viewport(&mut self, width: u32, height: u32, scale: f64) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        self.engine.set_viewport(
+            self.tab_id,
+            FyreViewportMetrics {
+                width: f64::from(w),
+                height: f64::from(h),
+                scale_factor: s,
+                refresh_rate_hz: 60.0,
+            },
+        );
+        let mut prof = self.engine.host().client_profile().clone();
+        if prof.width != w || prof.height != h || (prof.scale - s).abs() > 1e-3 {
+            prof.width = w;
+            prof.height = h;
+            prof.scale = s;
+            self.engine.set_client_profile(prof);
+            if self.active_route == "/desktop-native" {
+                self.navigate_to_route("/desktop-native");
+            }
+        }
+    }
+
+    /// Synchronizes `FyreClientProfile` polarity with OS `adw::StyleManager::is_dark()`.
+    pub fn sync_system_color_scheme(&mut self, dark: bool) {
+        let desired = if dark { FyreColorScheme::Dark } else { FyreColorScheme::Light };
+        let mut prof = self.engine.host().client_profile().clone();
+        if prof.color_scheme != desired {
+            prof.color_scheme = desired;
+            prof.theme = if dark { "adwaita-dark".to_owned() } else { "adwaita".to_owned() };
+            self.engine.set_client_profile(prof);
+            let route = self.active_route.clone();
+            self.navigate_to_route(&route);
+        }
     }
 
     #[must_use]
@@ -238,10 +355,22 @@ impl ShowcaseController {
 
     /// Processes queued widget events from a [`FyreGtkReconciler`] and executes live interactive demos.
     pub fn handle_reconciler_events(&mut self, events: Vec<GtkReconcilerEvent>) {
+        self.handle_reconciler_events_with_reconciler(events, None);
+    }
+
+    /// Processes queued widget events, optionally passing the live [`FyreGtkReconciler`] so
+    /// `/benchmark`'s 200-op burst accurately measures end-to-end GTK widget reconciliation time.
+    pub fn handle_reconciler_events_with_reconciler(
+        &mut self,
+        events: Vec<GtkReconcilerEvent>,
+        mut reconciler: Option<&mut FyreGtkReconciler>,
+    ) {
         for ev in events {
             match ev {
                 GtkReconcilerEvent::OfflineAction(act) => {
                     self.engine.trigger_offline_action(self.tab_id, &act);
+                    self.sync_active_route_from_nav();
+                    self.refresh_source_snapshot();
                 }
                 GtkReconcilerEvent::NavigateHref { url, presentation } => {
                     if let Some(pres) = presentation {
@@ -268,14 +397,25 @@ impl ShowcaseController {
                     }
                     self.refresh_source_snapshot();
                 }
+                GtkReconcilerEvent::AsyncImageReady(nid) => {
+                    if let Some(ref mut rec) = reconciler {
+                        rec.mark_async_image_ready(nid);
+                    } else {
+                        self.pending_async_images.push(nid);
+                    }
+                }
                 GtkReconcilerEvent::Input(input) => {
-                    self.handle_input_event(input);
+                    self.handle_input_event(input, reconciler.as_deref_mut());
                 }
             }
         }
     }
 
-    fn handle_input_event(&mut self, event: FyreInputEvent) {
+    fn handle_input_event(
+        &mut self,
+        event: FyreInputEvent,
+        reconciler: Option<&mut FyreGtkReconciler>,
+    ) {
         if let FyreInputEvent::Activate { node_id } = &event {
             let xml_id = self
                 .engine
@@ -284,13 +424,13 @@ impl ShowcaseController {
                 .and_then(|n| n.attr("id"))
                 .map(str::to_owned);
             if let Some(id_str) = xml_id {
-                self.handle_button_id(&id_str);
+                self.handle_button_id(&id_str, reconciler);
             }
         }
         self.engine.dispatch_input(self.tab_id, event);
     }
 
-    fn handle_button_id(&mut self, xml_id: &str) {
+    fn handle_button_id(&mut self, xml_id: &str, reconciler: Option<&mut FyreGtkReconciler>) {
         match xml_id {
             "btn-inc" | "btn-dec" | "btn-reset" => {
                 let next = match xml_id {
@@ -319,12 +459,38 @@ impl ShowcaseController {
                 self.engine.set_client_profile(FyreClientProfile::macos_quartz());
                 self.navigate_to_route("/desktop-native");
             }
-            "btn-suggested" | "btn-destructive" | "btn-flat" | "btn-pill" | "menu-copy" | "menu-share" => {
+            "btn-suggested" | "btn-destructive" | "btn-flat" | "btn-pill" => {
                 let clicks = self.button_clicks.fetch_add(1, Ordering::SeqCst) + 1;
                 self.update_text_by_xml_id(
                     "buttons-click-echo",
                     &format!("Total action activations: {clicks}"),
                 );
+            }
+            "menu-copy" => {
+                let _ = self.engine.host().invoke_capability(
+                    "fyre.clipboard",
+                    "writeString",
+                    r#"{"text":"https://fyre.dev/spec"}"#,
+                );
+                let clicks = self.button_clicks.fetch_add(1, Ordering::SeqCst) + 1;
+                self.update_text_by_xml_id(
+                    "buttons-click-echo",
+                    &format!("Copied https://fyre.dev/spec to clipboard (activations: {clicks})"),
+                );
+                self.last_toast = Some("Copied https://fyre.dev/spec to clipboard".to_owned());
+            }
+            "menu-share" => {
+                let _ = self.engine.host().invoke_capability(
+                    "fyre.share",
+                    "share",
+                    r#"{"title":"Fyre GTK Showcase","text":"Native GTK 4 + Libadwaita VML 2.0","url":"https://fyre.dev"}"#,
+                );
+                let clicks = self.button_clicks.fetch_add(1, Ordering::SeqCst) + 1;
+                self.update_text_by_xml_id(
+                    "buttons-click-echo",
+                    &format!("Shared https://fyre.dev via fyre.share (activations: {clicks})"),
+                );
+                self.last_toast = Some("Shared https://fyre.dev".to_owned());
             }
             "btn-toggle-reduced-motion" => {
                 let mut prof = self.engine.host().client_profile().clone();
@@ -334,10 +500,12 @@ impl ShowcaseController {
             }
             "btn-nav-back" => {
                 self.engine.go_back(self.tab_id);
+                self.sync_active_route_from_nav();
                 self.refresh_source_snapshot();
             }
             "btn-pop-root" => {
                 self.engine.pop_to_root(self.tab_id);
+                self.sync_active_route_from_nav();
                 self.refresh_source_snapshot();
             }
             "btn-open-sheet" => {
@@ -396,9 +564,25 @@ impl ShowcaseController {
                 self.navigate_to_route("/counter");
             }
             "btn-run-burst" => {
-                self.run_benchmark_burst();
+                self.run_benchmark_burst_with_reconciler(reconciler);
             }
             _ => {}
+        }
+    }
+
+    fn sync_active_route_from_nav(&mut self) {
+        if let Some(url) = self
+            .engine
+            .session(self.tab_id)
+            .and_then(|s| s.navigation.current_url())
+            .map(str::to_owned)
+        {
+            let path = url
+                .strip_prefix("https://showcase.fyre.local")
+                .unwrap_or(&url);
+            if path.starts_with('/') {
+                self.active_route = path.to_owned();
+            }
         }
     }
 
@@ -419,6 +603,15 @@ impl ShowcaseController {
 
     /// Runs a 200-op incremental diff burst across the 20 `/benchmark` rows and returns elapsed µs.
     pub fn run_benchmark_burst(&mut self) -> u128 {
+        self.run_benchmark_burst_with_reconciler(None)
+    }
+
+    /// Runs a 200-op incremental diff burst across the 20 `/benchmark` rows, optionally timing
+    /// incremental GTK 4 widget reconciliation on every batch, and updates the live UI readout.
+    pub fn run_benchmark_burst_with_reconciler(
+        &mut self,
+        mut reconciler: Option<&mut FyreGtkReconciler>,
+    ) -> u128 {
         let targets: Vec<FyreNodeId> = (1..=20)
             .filter_map(|i| {
                 self.engine
@@ -429,6 +622,7 @@ impl ShowcaseController {
         if targets.is_empty() {
             return 0;
         }
+        let include_gtk = reconciler.is_some();
         let start = Instant::now();
         for step in 0..10 {
             let ops: Vec<RenderOp> = targets
@@ -442,9 +636,39 @@ impl ShowcaseController {
                 .collect();
             let _ = self.engine.host_mut().emit_ops(self.tab_id, ops);
             self.engine.pump_events();
+            if let Some(ref mut rec) = reconciler {
+                self.reconcile_into(rec);
+            }
         }
         let elapsed_us = start.elapsed().as_micros();
-        self.last_bench_us = elapsed_us;
+        #[allow(clippy::cast_possible_truncation)]
+        self.last_bench_us.store(elapsed_us.min(u128::from(u64::MAX)) as u64, Ordering::SeqCst);
+
+        // Update visible benchmark card subtitle and summary text in place!
+        let label_suffix = if include_gtk {
+            " (200 ops + incremental GTK reconcile)"
+        } else {
+            " (200 ops headless)"
+        };
+        if let Some(card_id) = self
+            .engine
+            .session(self.tab_id)
+            .and_then(|s| s.store.find_by_xml_id("bench-card"))
+        {
+            let _ = self.engine.host_mut().emit_ops(
+                self.tab_id,
+                vec![RenderOp::SetAttribute {
+                    node_id: card_id,
+                    name: "subtitle".to_owned(),
+                    value: format!("Last burst duration: {elapsed_us} µs{label_suffix}"),
+                }],
+            );
+            self.engine.pump_events();
+        }
+        self.update_text_by_xml_id(
+            "bench-summary",
+            &format!("Last 200-op incremental burst: {elapsed_us} µs{label_suffix}"),
+        );
         elapsed_us
     }
 
@@ -492,6 +716,9 @@ impl ShowcaseController {
 
     /// Reconciles the current showcase tab onto a live [`FyreGtkReconciler`] on the GTK main thread.
     pub fn reconcile_into(&mut self, reconciler: &mut FyreGtkReconciler) {
+        for nid in self.pending_async_images.drain(..) {
+            reconciler.mark_async_image_ready(nid);
+        }
         let Some(session) = self.engine.session_mut(self.tab_id) else {
             return;
         };
@@ -500,12 +727,13 @@ impl ShowcaseController {
         let lc_ctx = session.lifecycle_context.clone();
         let geom = Arc::clone(&session.geometry);
         reconciler.set_frozen_snapshot(session.navigation.is_frozen_snapshot_active());
-        reconciler.reconcile(
+        reconciler.reconcile_with_geometry_arc(
             &session.store,
             &scroll_cmds,
             reduced,
             Some(&lc_ctx),
             Some(&geom),
+            Some(Arc::clone(&geom)),
         );
         for d in reconciler.drain_diagnostics() {
             self.engine.record_diagnostic(d);

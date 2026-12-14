@@ -37,9 +37,48 @@ pub fn escape_pango(raw: &str) -> String {
     out
 }
 
-/// Produces Pango-highlighted markup for a VML 2.0 XML document.
+#[derive(Clone, Copy)]
+struct InspectorPalette {
+    comment: &'static str,
+    doctype: &'static str,
+    bracket: &'static str,
+    tag: &'static str,
+    attr_name: &'static str,
+    attr_value: &'static str,
+    plain: &'static str,
+}
+
+const DARK_PALETTE: InspectorPalette = InspectorPalette {
+    comment: "#8b949e",
+    doctype: "#d2a8ff",
+    bracket: "#8b949e",
+    tag: "#7ee787",
+    attr_name: "#79c0ff",
+    attr_value: "#a5d6ff",
+    plain: "#e6edf3",
+};
+
+const LIGHT_PALETTE: InspectorPalette = InspectorPalette {
+    comment: "#57606a",
+    doctype: "#8250df",
+    bracket: "#57606a",
+    tag: "#116329",
+    attr_name: "#0550ae",
+    attr_value: "#0a3069",
+    plain: "#1f2328",
+};
+
+/// Produces Pango-highlighted markup for a VML 2.0 XML document (dark palette default).
 #[must_use]
 pub fn highlight_vml_pango(vml: &str) -> String {
+    highlight_vml_pango_themed(vml, true)
+}
+
+/// Produces Pango-highlighted markup for a VML 2.0 XML document using a contrast-safe palette
+/// matching the active Light or Dark appearance polarity.
+#[must_use]
+pub fn highlight_vml_pango_themed(vml: &str, dark: bool) -> String {
+    let pal = if dark { DARK_PALETTE } else { LIGHT_PALETTE };
     let mut out = String::with_capacity(vml.len() * 2);
     let mut chars = vml.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -55,30 +94,33 @@ pub fn highlight_vml_pango(vml: &str) -> String {
             if tag_buf.starts_with("!--") {
                 let _ = write!(
                     out,
-                    "<span foreground=\"#7d8590\">&lt;{}&gt;</span>",
+                    "<span foreground=\"{}\">&lt;{}&gt;</span>",
+                    pal.comment,
                     escape_pango(&tag_buf)
                 );
             } else if tag_buf.starts_with('!') {
                 let _ = write!(
                     out,
-                    "<span foreground=\"#d2a8ff\" weight=\"bold\">&lt;{}&gt;</span>",
+                    "<span foreground=\"{}\" weight=\"bold\">&lt;{}&gt;</span>",
+                    pal.doctype,
                     escape_pango(&tag_buf)
                 );
             } else {
-                out.push_str("<span foreground=\"#8b949e\">&lt;</span>");
+                let _ = write!(out, "<span foreground=\"{}\">&lt;</span>", pal.bracket);
                 let mut parts = tag_buf.splitn(2, char::is_whitespace);
                 let name = parts.next().unwrap_or("");
                 let rest = parts.next().unwrap_or("");
                 let _ = write!(
                     out,
-                    "<span foreground=\"#7ee787\" weight=\"bold\">{}</span>",
+                    "<span foreground=\"{}\" weight=\"bold\">{}</span>",
+                    pal.tag,
                     escape_pango(name)
                 );
                 if !rest.is_empty() {
                     out.push(' ');
-                    highlight_vml_attrs(&mut out, rest);
+                    highlight_vml_attrs(&mut out, rest, pal);
                 }
-                out.push_str("<span foreground=\"#8b949e\">&gt;</span>");
+                let _ = write!(out, "<span foreground=\"{}\">&gt;</span>", pal.bracket);
             }
         } else {
             out.push_str(&escape_pango(&ch.to_string()));
@@ -87,7 +129,7 @@ pub fn highlight_vml_pango(vml: &str) -> String {
     out
 }
 
-fn highlight_vml_attrs(out: &mut String, raw: &str) {
+fn highlight_vml_attrs(out: &mut String, raw: &str, pal: InspectorPalette) {
     let mut in_quote = false;
     let mut quote_ch = '"';
     let mut buf = String::new();
@@ -95,13 +137,23 @@ fn highlight_vml_attrs(out: &mut String, raw: &str) {
         if in_quote {
             buf.push(ch);
             if ch == quote_ch {
-                let _ = write!(out, "<span foreground=\"#a5d6ff\">{}</span>", escape_pango(&buf));
+                let _ = write!(
+                    out,
+                    "<span foreground=\"{}\">{}</span>",
+                    pal.attr_value,
+                    escape_pango(&buf)
+                );
                 buf.clear();
                 in_quote = false;
             }
         } else if ch == '"' || ch == '\'' {
             if !buf.is_empty() {
-                let _ = write!(out, "<span foreground=\"#79c0ff\">{}</span>", escape_pango(&buf));
+                let _ = write!(
+                    out,
+                    "<span foreground=\"{}\">{}</span>",
+                    pal.attr_name,
+                    escape_pango(&buf)
+                );
                 buf.clear();
             }
             in_quote = true;
@@ -112,44 +164,62 @@ fn highlight_vml_attrs(out: &mut String, raw: &str) {
         }
     }
     if !buf.is_empty() {
-        let _ = write!(out, "<span foreground=\"#79c0ff\">{}</span>", escape_pango(&buf));
+        let _ = write!(
+            out,
+            "<span foreground=\"{}\">{}</span>",
+            pal.attr_name,
+            escape_pango(&buf)
+        );
     }
 }
 
 /// Produces Pango-highlighted markup for a VSS 1.0 stylesheet (`gtk.vss` or `tokens.vss`).
 #[must_use]
 pub fn highlight_vss_pango(vss: &str) -> String {
+    highlight_vss_pango_themed(vss, true)
+}
+
+/// Produces Pango-highlighted markup for a VSS 1.0 stylesheet using a contrast-safe palette
+/// matching the active Light or Dark appearance polarity.
+#[must_use]
+pub fn highlight_vss_pango_themed(vss: &str, dark: bool) -> String {
+    let pal = if dark { DARK_PALETTE } else { LIGHT_PALETTE };
     let mut out = String::with_capacity(vss.len() * 2);
     for line in vss.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("/*") || trimmed.starts_with('*') {
             let _ = writeln!(
                 out,
-                "<span foreground=\"#7d8590\">{}</span>",
+                "<span foreground=\"{}\">{}</span>",
+                pal.comment,
                 escape_pango(line)
             );
         } else if trimmed.starts_with('@') {
             let _ = writeln!(
                 out,
-                "<span foreground=\"#d2a8ff\" weight=\"bold\">{}</span>",
+                "<span foreground=\"{}\" weight=\"bold\">{}</span>",
+                pal.doctype,
                 escape_pango(line)
             );
         } else if trimmed.starts_with("--") {
             let _ = writeln!(
                 out,
-                "<span foreground=\"#79c0ff\">{}</span>",
+                "<span foreground=\"{}\">{}</span>",
+                pal.attr_name,
                 escape_pango(line)
             );
         } else if trimmed.ends_with('{') || trimmed == "}" {
             let _ = writeln!(
                 out,
-                "<span foreground=\"#7ee787\" weight=\"bold\">{}</span>",
+                "<span foreground=\"{}\" weight=\"bold\">{}</span>",
+                pal.tag,
                 escape_pango(line)
             );
         } else {
             let _ = writeln!(
                 out,
-                "<span foreground=\"#e6edf3\">{}</span>",
+                "<span foreground=\"{}\">{}</span>",
+                pal.plain,
                 escape_pango(line)
             );
         }

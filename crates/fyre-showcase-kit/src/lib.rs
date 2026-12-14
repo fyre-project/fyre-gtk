@@ -11,6 +11,9 @@ pub mod routes;
 pub mod vss_fixtures;
 
 pub use controller::{RouteCheckResult, ShowcaseController};
-pub use inspector::{InspectorTab, escape_pango, highlight_vml_pango, highlight_vss_pango};
+pub use inspector::{
+    InspectorTab, escape_pango, highlight_vml_pango, highlight_vml_pango_themed,
+    highlight_vss_pango, highlight_vss_pango_themed,
+};
 pub use routes::{SHOWCASE_ROUTES, ShowcaseRoute, find_route};
 pub use vss_fixtures::{GTK_VSS, TOKENS_VSS};

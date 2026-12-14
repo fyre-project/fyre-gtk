@@ -8,12 +8,15 @@
 //! strictly in separate Layer-3 opt-in crates (`fyre-location`, `fyre-motion`, `fyre-notifications`)
 //! and are NEVER linked here!
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fyre_bridge::{FyreCapability, JsonValue, write_json_string};
-use gtk4::gdk;
+use gtk4::{gdk, gio, glib};
 use gtk4::prelude::*;
 
 // ============================================================================
@@ -62,6 +65,36 @@ impl GtkClipboardCapability {
 
     #[must_use]
     pub fn read_string(&self) -> String {
+        if self.use_gdk_display
+            && gtk4::is_initialized_main_thread()
+            && let Some(display) = gdk::Display::default()
+        {
+            let clipboard = display.clipboard();
+            let cached = self.buffer.lock().map(|g| g.clone()).unwrap_or_default();
+            if clipboard.is_local() && !cached.is_empty() {
+                return cached;
+            }
+            let result: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
+            let res_c = Rc::clone(&result);
+            clipboard.read_text_async(gio::Cancellable::NONE, move |res| {
+                let text = res.ok().flatten().map(|s| s.to_string());
+                *res_c.borrow_mut() = Some(text);
+            });
+            let ctx = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while result.borrow().is_none() && Instant::now() < deadline {
+                if !ctx.iteration(false) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if let Some(Some(text)) = result.borrow_mut().take() {
+                if let Ok(mut buf) = self.buffer.lock() {
+                    *buf = text.clone();
+                }
+                return text;
+            }
+            return cached;
+        }
         self.buffer.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
@@ -209,17 +242,46 @@ impl FyreCapability for GtkFilePickerCapability {
                 let handler_opt = self.handler.lock().ok().and_then(|g| g.clone());
                 if let Some(handler) = handler_opt {
                     let paths = handler(&req)?;
-                    let items: Vec<JsonValue> = paths
-                        .into_iter()
-                        .map(|p| JsonValue::String(p.to_string_lossy().into_owned()))
-                        .collect();
-                    let mut obj = BTreeMap::new();
-                    obj.insert("cancelled".to_owned(), JsonValue::Bool(items.is_empty()));
-                    obj.insert("files".to_owned(), JsonValue::Array(items));
-                    Ok(JsonValue::Object(obj).to_json_string())
-                } else {
-                    Ok("{\"cancelled\":true,\"files\":[],\"portal\":\"gtk4::FileDialog\"}".to_owned())
+                    return Ok(format_file_picker_result(&paths, false));
                 }
+                if gtk4::is_initialized_main_thread()
+                    && let Some(win) = active_mapped_gtk_window()
+                {
+                    let dialog = Self::build_gtk_file_dialog(&req);
+                    let picked: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+                    let main_loop = glib::MainLoop::new(None, false);
+                    let picked_c = Rc::clone(&picked);
+                    let loop_c = main_loop.clone();
+                    if req.multiple {
+                        dialog.open_multiple(Some(&win), gio::Cancellable::NONE, move |res| {
+                            if let Ok(list) = res {
+                                let mut out = picked_c.borrow_mut();
+                                for i in 0..list.n_items() {
+                                    if let Some(obj) = list.item(i)
+                                        && let Ok(file) = obj.downcast::<gio::File>()
+                                        && let Some(p) = file.path()
+                                    {
+                                        out.push(p);
+                                    }
+                                }
+                            }
+                            loop_c.quit();
+                        });
+                    } else {
+                        dialog.open(Some(&win), gio::Cancellable::NONE, move |res| {
+                            if let Ok(file) = res
+                                && let Some(p) = file.path()
+                            {
+                                picked_c.borrow_mut().push(p);
+                            }
+                            loop_c.quit();
+                        });
+                    }
+                    main_loop.run();
+                    let paths = picked.borrow().clone();
+                    return Ok(format_file_picker_result(&paths, true));
+                }
+                Ok("{\"cancelled\":true,\"files\":[],\"portal\":\"gtk4::FileDialog\"}".to_owned())
             }
             other => Err(format!("Unsupported fyre.filePicker method '{other}'")),
         }
@@ -305,11 +367,43 @@ impl FyreCapability for GtkShareCapability {
         let handler_opt = self.handler.lock().ok().and_then(|g| g.clone());
         if let Some(handler) = handler_opt {
             handler(&payload)?;
-        } else if let Some(ref uri) = payload.url
-            && gtk4::is_initialized_main_thread()
-        {
-            let _launcher = gtk4::UriLauncher::new(uri);
+        } else if gtk4::is_initialized_main_thread() {
+            if let Some(ref uri) = payload.url {
+                let win = active_mapped_gtk_window();
+                let launcher = gtk4::UriLauncher::new(uri);
+                launcher.launch(win.as_ref(), gio::Cancellable::NONE, |_| {});
+            } else if let Some(ref text) = payload.text
+                && let Some(display) = gdk::Display::default()
+            {
+                display.clipboard().set_text(text);
+            }
         }
         Ok("{\"ok\":true,\"shared\":true}".to_owned())
     }
+}
+
+fn active_mapped_gtk_window() -> Option<gtk4::Window> {
+    for w in gtk4::Window::list_toplevels() {
+        if let Ok(win) = w.downcast::<gtk4::Window>()
+            && win.is_visible()
+            && win.is_mapped()
+        {
+            return Some(win);
+        }
+    }
+    None
+}
+
+fn format_file_picker_result(paths: &[PathBuf], include_portal: bool) -> String {
+    let items: Vec<JsonValue> = paths
+        .iter()
+        .map(|p| JsonValue::String(p.to_string_lossy().into_owned()))
+        .collect();
+    let mut obj = BTreeMap::new();
+    obj.insert("cancelled".to_owned(), JsonValue::Bool(items.is_empty()));
+    obj.insert("files".to_owned(), JsonValue::Array(items));
+    if include_portal {
+        obj.insert("portal".to_owned(), JsonValue::String("gtk4::FileDialog".to_owned()));
+    }
+    JsonValue::Object(obj).to_json_string()
 }

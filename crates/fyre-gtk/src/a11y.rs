@@ -239,6 +239,16 @@ pub fn apply_aria_to_widget(
     }
 
     // Relations (aria-labelledby / aria-describedby)
+    apply_aria_relations_only(widget, labelled_by_target, described_by_target);
+}
+
+/// Updates only `aria-labelledby` / `aria-describedby` relations without re-applying properties
+/// or triggering live-region announcements.
+pub fn apply_aria_relations_only(
+    widget: &gtk4::Widget,
+    labelled_by_target: Option<&gtk4::Widget>,
+    described_by_target: Option<&gtk4::Widget>,
+) {
     if let Some(target) = labelled_by_target {
         let accessible = target.upcast_ref::<gtk4::Accessible>();
         widget.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[accessible])]);
@@ -247,20 +257,23 @@ pub fn apply_aria_to_widget(
         let accessible = target.upcast_ref::<gtk4::Accessible>();
         widget.update_relation(&[gtk4::accessible::Relation::DescribedBy(&[accessible])]);
     }
+}
 
-    // Live region announcement (GTK 4.14+ `Accessible::announce`)
-    if let Some(live) = aria.live
-        && let Some(msg) = aria.label.as_ref().or(aria.description.as_ref())
-    {
-        match live {
-            AriaLive::Polite => {
-                widget.announce(msg, gtk4::AccessibleAnnouncementPriority::Medium);
-            }
-            AriaLive::Assertive => {
-                widget.announce(msg, gtk4::AccessibleAnnouncementPriority::High);
-            }
-            AriaLive::Off => {}
+/// Announces a live-region message once via GTK 4.14+ `Accessible::announce`.
+/// Callers MUST gate this on actual text changes so screen readers are never spammed.
+pub fn announce_aria_live(widget: &gtk4::Widget, live: AriaLive, message: &str) {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match live {
+        AriaLive::Polite => {
+            widget.announce(trimmed, gtk4::AccessibleAnnouncementPriority::Medium);
         }
+        AriaLive::Assertive => {
+            widget.announce(trimmed, gtk4::AccessibleAnnouncementPriority::High);
+        }
+        AriaLive::Off => {}
     }
 }
 

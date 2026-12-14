@@ -91,6 +91,7 @@ pub struct FyreNodeStore {
     focused_node_id: Option<FyreNodeId>,
     last_applied_sequence: u64,
     next_version: u64,
+    document_generation: u64,
 }
 
 impl FyreNodeStore {
@@ -127,6 +128,18 @@ impl FyreNodeStore {
     #[must_use]
     pub const fn last_applied_sequence(&self) -> u64 {
         self.last_applied_sequence
+    }
+
+    /// Monotonic counter incremented on every `RenderOp::ResetDocument`.
+    #[must_use]
+    pub const fn document_generation(&self) -> u64 {
+        self.document_generation
+    }
+
+    /// Monotonic counter incremented on every node mutation inside the store.
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.next_version
     }
 
     /// Resets sequence tracking so the next fresh `ResetDocument` resync commit is accepted.
@@ -374,6 +387,7 @@ impl FyreNodeStore {
                 let old_ids: Vec<FyreNodeId> = self.nodes.keys().copied().collect();
                 self.nodes.clear();
                 report.removed_nodes.extend(old_ids);
+                self.document_generation = self.document_generation.saturating_add(1);
                 self.root_id = Some(root.id);
                 self.insert_subtree_iterative(root, None, report);
                 if let Some(fid) = self.focused_node_id

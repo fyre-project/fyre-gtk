@@ -5,17 +5,33 @@
 //! satisfying macOS Quartz (`NSApplication`) and Linux Wayland/X11 GTK 4 threading invariants!
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fyre_bridge::{
-    FyreClientProfile, FyreControlState, FyreNodeId, FyreScrollAnchor, FyreTabId,
-    LocalVmlMockHost, RenderCommit, RenderOp, VSS_MEDIA_TYPE, diag_codes,
+    FyreClientProfile, FyreControlState, FyreDialogKind, FyreDialogRequest, FyreInputEvent,
+    FyreLifecyclePresentation, FyreLifecycleTemplateTier, FyreNodeId, FyreScrollAnchor,
+    FyreSubtreeNode, FyreTabId, LocalVmlMockHost, RenderCommit, RenderOp, VSS_MEDIA_TYPE,
+    diag_codes,
 };
 use fyre_gtk::{
-    FyreEngine, FyreGtkReconciler, GtkReconcilerEvent, OfflineLifecycleContext,
-    PendingScrollCommand,
+    FetchedResource, FyreEngine, FyreGtkReconciler, FyreImageResourceFetcher,
+    FyreLifecycleOverlayHost, GtkReconcilerEvent, OfflineLifecycleContext, PendingScrollCommand,
+    build_gtk_alert_dialog,
 };
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
+use libadwaita::prelude::*;
+
+fn pump_gtk_main_context(ms: u64) {
+    let ctx = glib::MainContext::default();
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+        if !ctx.iteration(false) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
 
 fn main() {
     // Initialize GTK 4 + Libadwaita on the OS main thread.
@@ -27,6 +43,11 @@ fn main() {
     adw::init().expect("libadwaita init");
 
     test_rich_gtk4_and_libadwaita_widget_reconciliation();
+    test_incremental_widget_identity_controls_and_zero_css_warnings();
+    test_dialogs_modals_and_lifecycle_overlays_mounted();
+    test_aria_live_announce_never_spams_on_unchanged_reconcile();
+    test_async_image_off_ui_thread_decode_and_picture_render();
+    test_2000_depth_iterative_reconcile_and_drop();
     test_wai_aria_13_attributes_and_relations();
     test_fault_isolation_and_unknown_tag_fallback();
     test_lifecycle_context_and_offline_button_actions();
@@ -171,9 +192,705 @@ fn test_rich_gtk4_and_libadwaita_widget_reconciliation() {
         }) if *node_id == tf_id && value == "Grace"
     )));
 
-    // Verify GeometrySnapshot populated
+    // Verify GeometrySnapshot populated and ZERO GTK 4 CSS parsing warnings!
     assert!(session.geometry.tracked_count() >= 30);
     assert!(session.geometry.layout_box(btn_id).is_some());
+    assert!(
+        reconciler.css_parse_errors().is_empty(),
+        "unexpected GTK CSS parse warnings: {:?}",
+        reconciler.css_parse_errors()
+    );
+}
+
+fn test_incremental_widget_identity_controls_and_zero_css_warnings() {
+    let mut host = LocalVmlMockHost::new(FyreClientProfile::gnome_wayland_dark());
+    host.register_stylesheet(
+        "/styles/inc.vss",
+        VSS_MEDIA_TYPE,
+        r#"
+        body {
+            padding(16);
+        }
+        .centered-box {
+            max_width(420);
+            max_height(260);
+            opacity(0.5);
+            scale(1.2);
+            rotate(15);
+            cursor(pointer);
+        }
+        .aligned-label {
+            text_align(center);
+        }
+        "#,
+    );
+    host.register_static_route(
+        "/incremental",
+        r##"<!doctype gtk+vml>
+        <vml>
+          <head>
+            <title>Incremental Identity Test</title>
+            <link rel="stylesheet" type="text/gtk+vss" href="/styles/inc.vss" />
+          </head>
+          <body>
+            <VStack id="root-col" spacing="8">
+              <Text id="live-counter" class="aligned-label">Count: 0</Text>
+              <VStack id="styled-box" class="centered-box" style="on_click(box_tapped)">
+                <Circle id="shape-circle" diameter="72" style="fill(#e5a50a); stroke(#f9f06b, 2)" />
+                <Canvas id="shape-canvas" width="120" height="72" style="fill(#3584e4)" />
+              </VStack>
+              <TextField id="inc-entry" value="Ada" placeholder="Name" />
+              <SearchBar id="inc-search" value="" placeholder="Search" />
+              <DatePicker id="inc-date" value="2026-12-13" />
+              <PreferencesGroup title="Rows">
+                <ActionRow title="Row Toggle">
+                  <Toggle id="inc-toggle" checked="true" />
+                </ActionRow>
+                <ExpanderRow id="inc-exp-row" title="Details" expanded="true">
+                  <Label text="Inner" />
+                </ExpanderRow>
+              </PreferencesGroup>
+              <DisclosureGroup id="inc-disc" label="Notes" isExpanded="true">
+                <Text>Disclosure content</Text>
+              </DisclosureGroup>
+              <Slider id="inc-slider" value="40" min="0" max="100" step="1" />
+              <List id="inc-list" selectionMode="single">
+                <ActionRow id="row-0" title="First" />
+                <ActionRow id="row-1" title="Second" />
+              </List>
+              <Menu id="inc-menu" label="Actions" icon="open-menu-symbolic">
+                <Button label="Item" />
+              </Menu>
+              <Image id="inc-pic" src="" style="resizable(); aspect_ratio(cover)" />
+              <Spinner id="inc-spinner" spinning="true" />
+              <Link id="link-internal" destination="/vss" label="Go VSS" />
+              <Link id="link-unsafe" destination="javascript:alert(1)" label="Unsafe" />
+              <Toast id="inc-toast" title="Saved" revealed="true" />
+            </VStack>
+          </body>
+        </vml>"##,
+    );
+
+    let mut engine = FyreEngine::new(host);
+    engine.start().expect("start");
+    let tab = engine.open_tab(Some("https://test.fyre.local/incremental"));
+
+    let mut reconciler = FyreGtkReconciler::new(
+        Arc::clone(engine.registry()),
+        Arc::clone(engine.image_loader()),
+    );
+    reconciler.set_external_uri_launcher_enabled(false);
+
+    // Mount into a real GTK 4 window so layout allocation runs and compute_bounds() yields non-zero boxes!
+    let sc = gtk4::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(reconciler.root_widget())
+        .build();
+    let win = gtk4::Window::builder()
+        .default_width(800)
+        .default_height(640)
+        .child(&sc)
+        .build();
+    win.present();
+
+    let reconcile_frame = |eng: &FyreEngine<LocalVmlMockHost>, rec: &mut FyreGtkReconciler, reduced: bool| {
+        let sess = eng.session(tab).unwrap();
+        rec.reconcile_with_geometry_arc(
+            &sess.store,
+            &[],
+            reduced,
+            None,
+            Some(&sess.geometry),
+            Some(Arc::clone(&sess.geometry)),
+        );
+    };
+
+    reconcile_frame(&engine, &mut reconciler, false);
+    pump_gtk_main_context(120);
+
+    // 1. ZERO invalid GTK 4 CSS warnings!
+    assert!(
+        reconciler.css_parse_errors().is_empty(),
+        "GTK CSS parser reported warnings: {:?}",
+        reconciler.css_parse_errors()
+    );
+    let css = reconciler.compiled_css();
+    assert!(css.contains("padding: 16px;"), "<body> padding(16) missing from CSS: {css}");
+    assert!(!css.contains("max-width:"), "invalid GTK CSS max-width emitted: {css}");
+    assert!(!css.contains("max-height:"), "invalid GTK CSS max-height emitted: {css}");
+    assert!(!css.contains("text-align:"), "invalid GTK CSS text-align emitted: {css}");
+    assert!(!css.contains("opacity:"), "double opacity CSS emitted: {css}");
+    assert!(
+        css.contains("transform: scale(1.2) rotate(15deg);"),
+        "expected concatenated scale+rotate transform in CSS: {css}"
+    );
+
+    let find = |eng: &FyreEngine<LocalVmlMockHost>, xml_id: &str| {
+        eng.session(tab).unwrap().store.find_by_xml_id(xml_id).unwrap()
+    };
+    let circle_id = find(&engine, "shape-circle");
+    let circle_rule_prefix = format!(".fyre-n-{}", circle_id.0);
+    assert!(
+        !css.contains(&circle_rule_prefix),
+        "Circle fill()/stroke() must draw in Cairo, NOT emit CSS background/border: {css}"
+    );
+
+    // Verify native property mappings (GTK 4 quantizes opacity to 8-bit 128/255 ≈ 0.502)
+    let styled_box_w = reconciler.widget(find(&engine, "styled-box")).unwrap().clone();
+    assert!(
+        (styled_box_w.opacity() - 0.5).abs() < 0.01,
+        "opacity must be applied once (~0.5), got {}",
+        styled_box_w.opacity()
+    );
+    assert!(styled_box_w.cursor().is_some(), "cursor(pointer) must attach GdkCursor");
+
+    let lbl_id = find(&engine, "live-counter");
+    let lbl_w1 = reconciler.widget(lbl_id).unwrap().clone();
+    let lbl1 = lbl_w1.downcast_ref::<gtk4::Label>().unwrap();
+    assert!((lbl1.xalign() - 0.5).abs() < 1e-5);
+    assert_eq!(lbl1.justify(), gtk4::Justification::Center);
+
+    let toggle_w = reconciler.widget(find(&engine, "inc-toggle")).unwrap().clone();
+    assert_eq!(toggle_w.valign(), gtk4::Align::Center);
+    assert!(toggle_w.downcast_ref::<gtk4::Switch>().unwrap().is_active());
+
+    let menu_w = reconciler.widget(find(&engine, "inc-menu")).unwrap().clone();
+    let mb = menu_w.downcast_ref::<gtk4::MenuButton>().unwrap();
+    let mb_child = mb.child().expect("MenuButton with icon+label uses ButtonContent child");
+    let bc = mb_child.downcast_ref::<adw::ButtonContent>().expect("adw::ButtonContent");
+    assert_eq!(bc.label().as_str(), "Actions");
+    assert_eq!(bc.icon_name().as_str(), "open-menu-symbolic");
+
+    let pic_w = reconciler.widget(find(&engine, "inc-pic")).unwrap().clone();
+    let pic = pic_w.downcast_ref::<gtk4::Picture>().unwrap();
+    assert_eq!(pic.content_fit(), gtk4::ContentFit::Cover);
+
+    // Capture exact widget identities across all interactive controls before Frame 2..6
+    let entry_id = find(&engine, "inc-entry");
+    let search_id = find(&engine, "inc-search");
+    let date_id = find(&engine, "inc-date");
+    let exp_row_id = find(&engine, "inc-exp-row");
+    let disc_id = find(&engine, "inc-disc");
+    let slider_id = find(&engine, "inc-slider");
+    let list_id = find(&engine, "inc-list");
+    let spinner_id = find(&engine, "inc-spinner");
+    let root_col_id = find(&engine, "root-col");
+    let link_internal_id = find(&engine, "link-internal");
+    let link_unsafe_id = find(&engine, "link-unsafe");
+
+    let entry_w1 = reconciler.widget(entry_id).unwrap().clone();
+    let search_w1 = reconciler.widget(search_id).unwrap().clone();
+    let date_w1 = reconciler.widget(date_id).unwrap().clone();
+    let exp_row_w1 = reconciler.widget(exp_row_id).unwrap().clone();
+    let disc_w1 = reconciler.widget(disc_id).unwrap().clone();
+    let slider_w1 = reconciler.widget(slider_id).unwrap().clone();
+    let list_w1 = reconciler.widget(list_id).unwrap().clone();
+
+    // Verify initial DatePicker honors VML value="2026-12-13" (does NOT revert to today!)
+    let cal1 = date_w1.downcast_ref::<gtk4::Calendar>().unwrap();
+    assert_eq!((cal1.date().year(), cal1.date().month(), cal1.date().day_of_month()), (2026, 12, 13));
+
+    // Verify post-allocation GeometrySnapshot captured REAL non-zero layout bounds!
+    let entry_rect = engine
+        .session(tab)
+        .unwrap()
+        .geometry
+        .layout_box(entry_id)
+        .expect("entry geometry");
+    assert!(
+        entry_rect.width > 10.0 && entry_rect.height > 10.0,
+        "expected real allocated non-zero layout box, got {entry_rect:?} (win realized={} mapped={} {}x{}, root={}x{}, entry={}x{}, bounds={:?})",
+        win.is_realized(),
+        win.is_mapped(),
+        win.width(),
+        win.height(),
+        reconciler.root_widget().width(),
+        reconciler.root_widget().height(),
+        entry_w1.width(),
+        entry_w1.height(),
+        entry_w1.compute_bounds(reconciler.root_widget())
+    );
+
+    // ---- Frame 2: Type into Entry, move cursor, dispatch EditControl, reconcile -> identity + cursor preserved! ----
+    let entry = entry_w1.downcast_ref::<gtk4::Entry>().unwrap();
+    entry.set_text("Grace Hopper");
+    entry.set_position(5);
+    for ev in reconciler.drain_events() {
+        if let GtkReconcilerEvent::Input(inp) = ev {
+            engine.dispatch_input(tab, inp);
+        }
+    }
+    reconcile_frame(&engine, &mut reconciler, false);
+    assert_eq!(reconciler.widget(entry_id).unwrap(), &entry_w1, "TextField widget MUST NOT be torn down!");
+    assert_eq!(entry.text().as_str(), "Grace Hopper");
+    assert_eq!(entry.position(), 5, "TextField cursor position must survive reconcile!");
+
+    // ---- Frame 3: Type into SearchEntry -> immediate connect_changed sync (no 150ms wipe!) ----
+    let se = search_w1.downcast_ref::<gtk4::SearchEntry>().unwrap();
+    se.set_text("wayland");
+    let search_evs = reconciler.drain_events();
+    assert!(
+        search_evs.iter().any(|e| matches!(
+            e,
+            GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                node_id,
+                state: FyreControlState::Text { value, .. }
+            }) if *node_id == search_id && value == "wayland"
+        )),
+        "SearchBar must emit immediate EditControl on connect_changed: {search_evs:?}"
+    );
+    for ev in search_evs {
+        if let GtkReconcilerEvent::Input(inp) = ev {
+            engine.dispatch_input(tab, inp);
+        }
+    }
+    reconcile_frame(&engine, &mut reconciler, false);
+    assert_eq!(reconciler.widget(search_id).unwrap(), &search_w1);
+    assert_eq!(se.text().as_str(), "wayland");
+
+    // ---- Frame 4: Select date 2025-07-04 on Calendar -> persists cleanly across reconcile! ----
+    let dt_target = glib::DateTime::from_local(2025, 7, 4, 0, 0, 0.0).unwrap();
+    #[allow(deprecated)]
+    cal1.select_day(&dt_target);
+    let date_evs = reconciler.drain_events();
+    assert!(
+        date_evs.iter().any(|e| matches!(
+            e,
+            GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                node_id,
+                state: FyreControlState::Date(d)
+            }) if *node_id == date_id && d == "2025-07-04"
+        )),
+        "DatePicker must emit EditControl::Date: {date_evs:?}"
+    );
+    for ev in date_evs {
+        if let GtkReconcilerEvent::Input(inp) = ev {
+            engine.dispatch_input(tab, inp);
+        }
+    }
+    reconcile_frame(&engine, &mut reconciler, false);
+    assert_eq!(reconciler.widget(date_id).unwrap(), &date_w1);
+    assert_eq!((cal1.date().year(), cal1.date().month(), cal1.date().day_of_month()), (2025, 7, 4));
+
+    // ---- Frame 5: Toggle ExpanderRow, DisclosureGroup, Slider, List -> all emit EditControl & persist! ----
+    let exp_row = exp_row_w1.downcast_ref::<adw::ExpanderRow>().unwrap();
+    exp_row.set_expanded(false);
+    let disc = disc_w1.downcast_ref::<gtk4::Expander>().unwrap();
+    disc.set_expanded(false);
+    let scale = slider_w1.downcast_ref::<gtk4::Scale>().unwrap();
+    scale.set_value(82.0);
+    let list = list_w1.downcast_ref::<gtk4::ListBox>().unwrap();
+    let row1 = list.row_at_index(1).expect("row 1");
+    list.select_row(Some(&row1));
+
+    let ctrl_evs = reconciler.drain_events();
+    assert!(ctrl_evs.iter().any(|e| matches!(
+        e,
+        GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+            node_id,
+            state: FyreControlState::Checked(false)
+        }) if *node_id == exp_row_id
+    )));
+    assert!(ctrl_evs.iter().any(|e| matches!(
+        e,
+        GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+            node_id,
+            state: FyreControlState::Checked(false)
+        }) if *node_id == disc_id
+    )));
+    assert!(ctrl_evs.iter().any(|e| matches!(
+        e,
+        GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+            node_id,
+            state: FyreControlState::Selection(sel)
+        }) if *node_id == list_id && sel.first().map(String::as_str) == Some("row-1")
+    )));
+    for ev in ctrl_evs {
+        if let GtkReconcilerEvent::Input(inp) = ev {
+            engine.dispatch_input(tab, inp);
+        }
+    }
+    reconcile_frame(&engine, &mut reconciler, false);
+    assert_eq!(reconciler.widget(exp_row_id).unwrap(), &exp_row_w1);
+    assert!(!exp_row.is_expanded());
+    assert_eq!(reconciler.widget(disc_id).unwrap(), &disc_w1);
+    assert!(!disc.is_expanded());
+    assert_eq!(reconciler.widget(slider_id).unwrap(), &slider_w1);
+    assert!((scale.value() - 82.0).abs() < 1e-6);
+    assert_eq!(reconciler.widget(list_id).unwrap(), &list_w1);
+    assert_eq!(list.selected_row().as_ref(), Some(&row1));
+
+    // ---- Frame 6: Incremental SetText + InsertSubtree + RemoveNode + reduced_motion Spinner ----
+    let text_child_id = engine
+        .session(tab)
+        .unwrap()
+        .store
+        .node(lbl_id)
+        .unwrap()
+        .child_ids[0];
+    let inserted_id = engine.host().allocate_node_ids(tab, 2).unwrap();
+    let inserted_node = FyreSubtreeNode::element(inserted_id, "Text")
+        .with_attr("id", "inserted-item")
+        .with_children(vec![FyreSubtreeNode::text(FyreNodeId(inserted_id.0 + 1), "Inserted Live")]);
+    let _ = engine.host_mut().emit_ops(
+        tab,
+        vec![
+            RenderOp::SetText { node_id: text_child_id, text: "Count: 42".into() },
+            RenderOp::InsertSubtree {
+                parent_id: root_col_id,
+                previous_sibling_id: Some(lbl_id),
+                node: inserted_node,
+            },
+        ],
+    );
+    engine.pump_events();
+    reconcile_frame(&engine, &mut reconciler, true);
+
+    // Exact widget identities preserved across incremental SetText + InsertSubtree!
+    assert_eq!(reconciler.widget(lbl_id).unwrap(), &lbl_w1);
+    assert_eq!(lbl1.text().as_str(), "Count: 42");
+    assert_eq!(reconciler.widget(entry_id).unwrap(), &entry_w1);
+    assert_eq!(
+        reconciler
+            .widget(inserted_id)
+            .unwrap()
+            .downcast_ref::<gtk4::Label>()
+            .unwrap()
+            .text()
+            .as_str(),
+        "Inserted Live"
+    );
+    // Spinner stopped on reduced_motion == true
+    let sp = reconciler
+        .widget(spinner_id)
+        .unwrap()
+        .downcast_ref::<gtk4::Spinner>()
+        .unwrap()
+        .clone();
+    assert!(!sp.is_spinning(), "Spinner must stop when reduced_motion is active");
+
+    // Incremental RemoveNode removes inserted child while preserving siblings
+    let _ = engine
+        .host_mut()
+        .emit_ops(tab, vec![RenderOp::RemoveNode { node_id: inserted_id }]);
+    engine.pump_events();
+    reconcile_frame(&engine, &mut reconciler, false);
+    assert!(reconciler.widget(inserted_id).is_none());
+    assert_eq!(reconciler.widget(entry_id).unwrap(), &entry_w1);
+    assert!(sp.is_spinning(), "Spinner resumes when reduced_motion is false");
+
+    // Link: internal `/vss` navigates cleanly; unsafe `javascript:` is blocked!
+    let internal_link = reconciler
+        .widget(link_internal_id)
+        .unwrap()
+        .downcast_ref::<gtk4::LinkButton>()
+        .unwrap();
+    internal_link.emit_by_name::<bool>("activate-link", &[]);
+    let link_evs = reconciler.drain_events();
+    assert!(link_evs.iter().any(|e| matches!(
+        e,
+        GtkReconcilerEvent::NavigateHref { url, .. } if url == "/vss"
+    )));
+
+    let unsafe_link = reconciler
+        .widget(link_unsafe_id)
+        .unwrap()
+        .downcast_ref::<gtk4::LinkButton>()
+        .unwrap();
+    assert_eq!(unsafe_link.uri().as_str(), "", "unsafe javascript: link must not get fallback URI");
+    unsafe_link.emit_by_name::<bool>("activate-link", &[]);
+    assert!(
+        reconciler.drain_events().is_empty(),
+        "clicking unsafe javascript: link must be completely blocked"
+    );
+
+    win.close();
+}
+
+fn test_dialogs_modals_and_lifecycle_overlays_mounted() {
+    // 1. Prompt dialog builds real adw::AlertDialog + editable gtk4::Entry
+    let prompt_req = FyreDialogRequest {
+        id: 77,
+        tab_id: FyreTabId(1),
+        kind: FyreDialogKind::Prompt {
+            message: "Enter tag:".into(),
+            default_text: "FyreCard".into(),
+        },
+    };
+    let (dlg, entry_opt) = build_gtk_alert_dialog(&prompt_req);
+    assert_eq!(dlg.heading().as_deref(), Some("Prompt"));
+    let entry = entry_opt.expect("Prompt dialog must include real gtk4::Entry");
+    assert_eq!(entry.text().as_str(), "FyreCard");
+    entry.set_text("CustomWidget");
+    assert_eq!(entry.text().as_str(), "CustomWidget");
+
+    // 2. Real mounted FyreLifecycleOverlayHost (`Overlay` & `Replace` + Tier-1 origin check!)
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route(
+        "/lifecycle",
+        r#"<!doctype gtk+vml>
+        <vml>
+          <head>
+            <StatusPage template="disconnected" presentation="overlay" title="Offline Tier 1">
+              <Text id="lc-msg" context="errorMessage">Offline</Text>
+              <Button id="lc-retry" action="retry" label="Retry" />
+            </StatusPage>
+            <StatusPage template="error" presentation="replace" title="Error 503 Tier 1">
+              <Text id="lc-code" context="statusCode">500</Text>
+              <Button id="lc-back" action="back" label="Back" />
+            </StatusPage>
+          </head>
+          <body><Text>Main Live Content</Text></body>
+        </vml>"#,
+    );
+    let mut engine = FyreEngine::new(host);
+    engine.start().expect("start");
+    let tab = engine.open_tab(Some("https://showcase.fyre.local/lifecycle"));
+
+    let mut lc_host = FyreLifecycleOverlayHost::new(
+        Arc::clone(engine.registry()),
+        Arc::clone(engine.image_loader()),
+    );
+    lc_host.sync(engine.session(tab).unwrap());
+    assert!(!lc_host.is_overlay_visible());
+
+    // Trigger simulated offline -> Tier 1 LiveHead Overlay mounted!
+    engine.host_mut().set_simulated_offline(true);
+    engine.navigate(tab, "https://showcase.fyre.local/uncached");
+    {
+        let sess = engine.session(tab).unwrap();
+        let (tpl, tier) = sess.active_lifecycle.as_ref().expect("active disconnected lifecycle");
+        assert_eq!(*tier, FyreLifecycleTemplateTier::LiveHead);
+        assert_eq!(tpl.presentation, FyreLifecyclePresentation::Overlay);
+        lc_host.sync(sess);
+    }
+    assert!(lc_host.is_overlay_visible());
+    assert!(lc_host.overlay_widget().has_css_class("fyre-lifecycle-scrim"));
+    assert!(lc_host.reconciler().widget_count() >= 3);
+
+    // Click Retry button inside mounted lifecycle overlay!
+    let retry_btn = find_button_by_label(lc_host.overlay_widget().upcast_ref(), "Retry")
+        .expect("mounted Retry button inside lifecycle overlay");
+    retry_btn.emit_clicked();
+    let evs = lc_host.reconciler_mut().drain_events();
+    assert!(evs.iter().any(|e| matches!(e, GtkReconcilerEvent::OfflineAction(a) if a == "retry")));
+
+    // Trigger HTTP 503 -> Tier 1 LiveHead Replace mounted with statusCode="503"!
+    engine.host_mut().set_simulated_offline(false);
+    engine.host_mut().set_simulated_status("/err503", Some(503));
+    engine.navigate(tab, "https://showcase.fyre.local/err503");
+    {
+        let sess = engine.session(tab).unwrap();
+        let (tpl, tier) = sess.active_lifecycle.as_ref().expect("active 503 lifecycle");
+        assert_eq!(*tier, FyreLifecycleTemplateTier::LiveHead);
+        assert_eq!(tpl.presentation, FyreLifecyclePresentation::Replace);
+        lc_host.sync(sess);
+    }
+    assert!(lc_host.is_overlay_visible());
+    assert!(lc_host.overlay_widget().has_css_class("fyre-lifecycle-replace"));
+    let back_btn = find_button_by_label(lc_host.overlay_widget().upcast_ref(), "Back")
+        .expect("mounted Back button inside replace overlay");
+    back_btn.emit_clicked();
+    let back_evs = lc_host.reconciler_mut().drain_events();
+    assert!(back_evs.iter().any(|e| matches!(e, GtkReconcilerEvent::OfflineAction(a) if a == "back")));
+}
+
+fn find_button_by_label(root: &gtk4::Widget, target_label: &str) -> Option<gtk4::Button> {
+    let mut stack = vec![root.clone()];
+    while let Some(w) = stack.pop() {
+        if let Some(btn) = w.downcast_ref::<gtk4::Button>()
+            && btn.label().as_deref() == Some(target_label)
+        {
+            return Some(btn.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            stack.push(c.clone());
+            child = c.next_sibling();
+        }
+    }
+    None
+}
+
+fn test_aria_live_announce_never_spams_on_unchanged_reconcile() {
+    let mut store = fyre_gtk::FyreNodeStore::new();
+    let root = FyreSubtreeNode::element(FyreNodeId(1), "VStack").with_children(vec![
+        FyreSubtreeNode::element(FyreNodeId(2), "Text")
+            .with_attr("role", "status")
+            .with_attr("aria-live", "polite")
+            .with_children(vec![FyreSubtreeNode::text(FyreNodeId(3), "Ready")]),
+        FyreSubtreeNode::element(FyreNodeId(4), "Text")
+            .with_children(vec![FyreSubtreeNode::text(FyreNodeId(5), "Other")]),
+    ]);
+    assert!(
+        store
+            .apply_commit(&RenderCommit {
+                tab_id: FyreTabId(1),
+                sequence: 1,
+                timestamp_ns: 0,
+                style_table: Vec::new(),
+                ops: vec![RenderOp::ResetDocument { root }],
+                diagnostics: Vec::new(),
+            })
+            .applied
+    );
+
+    let reg = Arc::new(fyre_gtk::FyreElementRegistry::new());
+    let loader = Arc::new(fyre_gtk::FyreImageLoader::new());
+    let mut rec = FyreGtkReconciler::new(reg, loader);
+
+    rec.reconcile(&store, &[], false, None, None);
+    assert_eq!(rec.live_announce_count(), 1, "must announce once on initial mount");
+
+    // Mutate unrelated sibling 2x -> live region must NOT re-announce!
+    for seq in 2..=3 {
+        assert!(
+            store
+                .apply_commit(&RenderCommit {
+                    tab_id: FyreTabId(1),
+                    sequence: seq,
+                    timestamp_ns: 0,
+                    style_table: Vec::new(),
+                    ops: vec![RenderOp::SetText {
+                        node_id: FyreNodeId(5),
+                        text: format!("Other {seq}"),
+                    }],
+                    diagnostics: Vec::new(),
+                })
+                .applied
+        );
+        rec.reconcile(&store, &[], false, None, None);
+    }
+    assert_eq!(rec.live_announce_count(), 1, "live region must NOT spam on unrelated updates");
+
+    // Now actually change the live-region text -> announces once more
+    assert!(
+        store
+            .apply_commit(&RenderCommit {
+                tab_id: FyreTabId(1),
+                sequence: 4,
+                timestamp_ns: 0,
+                style_table: Vec::new(),
+                ops: vec![RenderOp::SetText { node_id: FyreNodeId(3), text: "Saved!".into() }],
+                diagnostics: Vec::new(),
+            })
+            .applied
+    );
+    rec.reconcile(&store, &[], false, None, None);
+    assert_eq!(rec.live_announce_count(), 2, "live region must announce when text changes");
+}
+
+fn test_async_image_off_ui_thread_decode_and_picture_render() {
+    // Minimal valid 1x1 RGBA PNG
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    struct PngFetcher;
+    impl FyreImageResourceFetcher for PngFetcher {
+        fn fetch_image_data(&self, _url: &str, _max_bytes: usize) -> Result<FetchedResource, String> {
+            Ok(FetchedResource {
+                data: TINY_PNG.to_vec(),
+                mime_type: Some("image/png".into()),
+                status_code: Some(200),
+                etag: None,
+            })
+        }
+    }
+
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route(
+        "/img",
+        r#"<!doctype gtk+vml><vml><body>
+          <AsyncImage id="hero-img" src="https://cdn.fyre.local/tiny.png">
+            <VStack template="phase.empty"><Text>Loading...</Text></VStack>
+            <VStack template="phase.success"><Badge>Loaded</Badge></VStack>
+          </AsyncImage>
+        </body></vml>"#,
+    );
+    let mut engine = FyreEngine::new(host);
+    engine.image_loader().set_fetcher(Arc::new(PngFetcher));
+    engine.start().expect("start");
+    let tab = engine.open_tab(Some("https://test.fyre.local/img"));
+
+    let mut rec = FyreGtkReconciler::new(
+        Arc::clone(engine.registry()),
+        Arc::clone(engine.image_loader()),
+    );
+    // Installing event callback activates non-blocking off-UI-thread fetch & decode!
+    rec.set_event_callback(|| {});
+    let sess = engine.session(tab).unwrap();
+    let img_id = sess.store.find_by_xml_id("hero-img").unwrap();
+    rec.reconcile(&sess.store, &[], false, None, None);
+
+    // Wait for background thread decode to emit AsyncImageReady on main context
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_ready = false;
+    while Instant::now() < deadline {
+        pump_gtk_main_context(10);
+        for ev in rec.drain_events() {
+            if ev == GtkReconcilerEvent::AsyncImageReady(img_id) {
+                rec.mark_async_image_ready(img_id);
+                got_ready = true;
+            }
+        }
+        if got_ready {
+            break;
+        }
+    }
+    assert!(got_ready, "expected off-UI-thread AsyncImageReady notification");
+
+    rec.reconcile(&sess.store, &[], false, None, None);
+    let img_box = rec
+        .widget(img_id)
+        .unwrap()
+        .downcast_ref::<gtk4::Box>()
+        .expect("AsyncImage container");
+    let first = img_box.first_child().expect("Picture widget");
+    let pic = first
+        .downcast_ref::<gtk4::Picture>()
+        .expect("AsyncImage phase.success must render real gtk4::Picture");
+    assert!(pic.paintable().is_some(), "decoded gdk::Texture must be attached to Picture");
+    assert!(first.next_sibling().is_some(), "phase.success slot child must also remain mounted");
+}
+
+fn test_2000_depth_iterative_reconcile_and_drop() {
+    let depth = 2_000u64;
+    let mut root = FyreSubtreeNode::element(FyreNodeId(depth), "Text")
+        .with_children(vec![FyreSubtreeNode::text(FyreNodeId(depth + 1), "deep-leaf")]);
+    for id in (1..depth).rev() {
+        root = FyreSubtreeNode::element(FyreNodeId(id), "VStack").with_children(vec![root]);
+    }
+    let mut store = fyre_gtk::FyreNodeStore::new();
+    assert!(
+        store
+            .apply_commit(&RenderCommit {
+                tab_id: FyreTabId(1),
+                sequence: 1,
+                timestamp_ns: 0,
+                style_table: Vec::new(),
+                ops: vec![RenderOp::ResetDocument { root }],
+                diagnostics: Vec::new(),
+            })
+            .applied
+    );
+
+    let reg = Arc::new(fyre_gtk::FyreElementRegistry::new());
+    let loader = Arc::new(fyre_gtk::FyreImageLoader::new());
+    let mut rec = FyreGtkReconciler::new(reg, loader);
+    rec.reconcile(&store, &[], false, None, None);
+    assert_eq!(rec.widget_count(), 2_000);
+    let leaf = rec
+        .widget(FyreNodeId(depth))
+        .unwrap()
+        .downcast_ref::<gtk4::Label>()
+        .unwrap();
+    assert_eq!(leaf.text().as_str(), "deep-leaf");
+    drop(rec);
 }
 
 fn test_wai_aria_13_attributes_and_relations() {

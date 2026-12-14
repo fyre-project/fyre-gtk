@@ -430,11 +430,25 @@ fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> Strin
             format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{res}}}")
         }
         "fyre.invokeCapability" => {
-            let cap_id = params.and_then(|p| p.get("capabilityId")).and_then(JsonValue::as_str).unwrap_or("");
-            let meth = params.and_then(|p| p.get("method")).and_then(JsonValue::as_str).unwrap_or("");
-            let payload = params.and_then(|p| p.get("payload")).map_or_else(|| "{}".to_owned(), JsonValue::to_json_string);
+            let cap_id = params
+                .and_then(|p| p.get("capabilityId"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let meth = params
+                .and_then(|p| p.get("method"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let payload = params
+                .and_then(|p| p.get("payload"))
+                .map_or_else(|| "{}".to_owned(), JsonValue::to_json_string);
             let caps = state.read().ok().and_then(|g| g.capabilities.clone());
-            match caps.map(|c| c.invoke(cap_id, meth, &payload)) {
+            let invoked = caps.map(|c| {
+                run_on_gtk_main_thread(move || c.invoke(&cap_id, &meth, &payload))
+                    .unwrap_or_else(|| Err("GTK main thread dispatch timed out".to_owned()))
+            });
+            match invoked {
                 Some(Ok(res)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{res}}}"),
                 Some(Err(err)) => {
                     let mut msg = String::new();
@@ -447,10 +461,20 @@ fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> Strin
         "fyre.invokeFunction" => {
             let tab_id = FyreTabId(params.and_then(|p| p.get("tabId")).and_then(JsonValue::as_u64).unwrap_or(1));
             let node_id = FyreNodeId(params.and_then(|p| p.get("nodeId")).and_then(JsonValue::as_u64).unwrap_or(1));
-            let fn_name = params.and_then(|p| p.get("name")).and_then(JsonValue::as_str).unwrap_or("");
-            let arg = params.and_then(|p| p.get("argument")).map_or_else(|| "{}".to_owned(), JsonValue::to_json_string);
+            let fn_name = params
+                .and_then(|p| p.get("name"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let arg = params
+                .and_then(|p| p.get("argument"))
+                .map_or_else(|| "{}".to_owned(), JsonValue::to_json_string);
             let reg = state.read().ok().and_then(|g| g.registry.clone());
-            match reg.map(|r| r.invoke_function(tab_id, node_id, fn_name, &arg)) {
+            let invoked = reg.map(|r| {
+                run_on_gtk_main_thread(move || r.invoke_function(tab_id, node_id, &fn_name, &arg))
+                    .unwrap_or_else(|| Err("GTK main thread dispatch timed out".to_owned()))
+            });
+            match invoked {
                 Some(Ok(res)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{res}}}"),
                 Some(Err(err)) => {
                     let mut msg = String::new();
@@ -469,4 +493,21 @@ fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> Strin
             format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32601,\"message\":{msg}}}}}")
         }
     }
+}
+
+/// Runs `f` on the GTK main thread when GTK is initialized and the caller is on a background
+/// thread (e.g. `FyreDevToolsServer`'s TCP worker thread), preventing off-main-thread GTK UB.
+fn run_on_gtk_main_thread<T, F>(f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if !gtk4::is_initialized() || gtk4::is_initialized_main_thread() {
+        return Some(f());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    gtk4::glib::MainContext::default().invoke(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_millis(500)).ok()
 }

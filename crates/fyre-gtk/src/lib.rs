@@ -17,7 +17,10 @@ pub mod reconciler;
 pub mod registry;
 pub mod store;
 
-pub use a11y::{AriaChecked, AriaLive, AriaMetadata, apply_aria_to_widget};
+pub use a11y::{
+    AriaChecked, AriaLive, AriaMetadata, announce_aria_live, apply_aria_relations_only,
+    apply_aria_to_widget,
+};
 pub use attributes::{SafeAttributes, sanitize_url};
 pub use capabilities::{
     FilePickerHandler, FilePickerRequest, GtkClipboardCapability, GtkFilePickerCapability,
@@ -28,8 +31,8 @@ pub use devtools::{
     DevToolsSnapshot, FyreDevToolsServer, FyreDiagnosticsOverlay, FyreNodeHighlightOverlay,
 };
 pub use engine::{
-    FyreEngine, FyreReachabilityMonitor, FyreTabSession, OfflineLifecycleContext,
-    build_gtk_alert_dialog,
+    FyreEngine, FyreLifecycleOverlayHost, FyreReachabilityMonitor, FyreTabSession,
+    OfflineLifecycleContext, build_gtk_alert_dialog,
 };
 pub use media::{
     AsyncImagePhase, CachedImage, DEFAULT_IMAGE_CACHE_ENTRIES, FetchedResource,
@@ -39,9 +42,10 @@ pub use media::{
 };
 pub use modifiers::{
     BUILTIN_MODIFIER_NAMES, CustomModifierHandler, DEFAULT_LRU_CAPACITY, GtkAlignToken,
-    GtkModifierEngine, MAX_AST_NODES, MAX_EXPR_DEPTH, MAX_MODIFIERS_PER_STYLE, MAX_PARSE_ISSUES,
-    MAX_STYLE_BYTES, ModifierArg, ModifierCall, ModifierContext, ParsedModifierChain,
-    ResolvedGtkStyle, builtin_modifier_context, is_builtin_modifier, parse_modifier_chain_uncached,
+    GtkModifierEngine, GtkTextAlign, MAX_AST_NODES, MAX_EXPR_DEPTH, MAX_MODIFIERS_PER_STYLE,
+    MAX_PARSE_ISSUES, MAX_STYLE_BYTES, ModifierArg, ModifierCall, ModifierContext,
+    ParsedModifierChain, ResolvedGtkStyle, builtin_modifier_context, is_builtin_modifier,
+    parse_modifier_chain_uncached,
 };
 pub use navigation::{
     ActiveModalPresentation, FyreDeepLinkConfiguration, FyreDeepLinkRouter,

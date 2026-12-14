@@ -906,3 +906,175 @@ pub fn build_gtk_alert_dialog(req: &FyreDialogRequest) -> (libadwaita::AlertDial
         }
     }
 }
+
+/// Live GTK 4 + Libadwaita host widget rendering `<head>` lifecycle templates
+/// (`session.active_lifecycle`, distinguishing `Overlay` vs `Replace`) and non-blocking
+/// `NavigationErrorBanner` (`session.navigation.error_banner()`) (`SPEC.md` §9.4).
+pub struct FyreLifecycleOverlayHost {
+    overlay_container: gtk4::Box,
+    surface_frame: gtk4::Box,
+    tier_badge: gtk4::Label,
+    error_banner: libadwaita::Banner,
+    reconciler: crate::reconciler::FyreGtkReconciler,
+    template_store: FyreNodeStore,
+    next_seq: u64,
+    last_sig: Option<String>,
+}
+
+impl FyreLifecycleOverlayHost {
+    #[must_use]
+    pub fn new(registry: Arc<FyreElementRegistry>, image_loader: Arc<FyreImageLoader>) -> Self {
+        use gtk4::prelude::*;
+
+        let overlay_container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        overlay_container.set_hexpand(true);
+        overlay_container.set_vexpand(true);
+        overlay_container.set_visible(false);
+
+        let surface_frame = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        surface_frame.set_halign(gtk4::Align::Center);
+        surface_frame.set_valign(gtk4::Align::Center);
+
+        let tier_badge = gtk4::Label::new(None);
+        tier_badge.add_css_class("fyre-badge");
+        tier_badge.set_halign(gtk4::Align::Center);
+
+        let reconciler = crate::reconciler::FyreGtkReconciler::new(registry, image_loader);
+        surface_frame.append(&tier_badge);
+        surface_frame.append(reconciler.root_widget());
+        overlay_container.append(&surface_frame);
+
+        let error_banner = libadwaita::Banner::new("");
+        error_banner.set_button_label(Some("Retry"));
+        error_banner.set_revealed(false);
+
+        Self {
+            overlay_container,
+            surface_frame,
+            tier_badge,
+            error_banner,
+            reconciler,
+            template_store: FyreNodeStore::new(),
+            next_seq: 1,
+            last_sig: None,
+        }
+    }
+
+    #[must_use]
+    pub fn overlay_widget(&self) -> &gtk4::Box {
+        &self.overlay_container
+    }
+
+    #[must_use]
+    pub fn banner_widget(&self) -> &libadwaita::Banner {
+        &self.error_banner
+    }
+
+    #[must_use]
+    pub fn reconciler(&self) -> &crate::reconciler::FyreGtkReconciler {
+        &self.reconciler
+    }
+
+    pub fn reconciler_mut(&mut self) -> &mut crate::reconciler::FyreGtkReconciler {
+        &mut self.reconciler
+    }
+
+    #[must_use]
+    pub fn is_overlay_visible(&self) -> bool {
+        use gtk4::prelude::*;
+        self.overlay_container.is_visible()
+    }
+
+    /// Synchronizes both the `<head>` lifecycle overlay (`Overlay` vs `Replace`) and the
+    /// navigation error banner with `session`.
+    pub fn sync(&mut self, session: &FyreTabSession) {
+        use gtk4::prelude::*;
+
+        if let Some((tpl, tier)) = &session.active_lifecycle {
+            let presentation = session
+                .effective_lifecycle_presentation()
+                .unwrap_or(FyreLifecyclePresentation::Overlay);
+            let sig = format!(
+                "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                tpl.kind,
+                tier,
+                presentation,
+                session.lifecycle_context.error_message,
+                session.lifecycle_context.status_code,
+                session.lifecycle_context.failed_url
+            );
+
+            self.error_banner.set_revealed(false);
+
+            if self.last_sig.as_deref() != Some(sig.as_str()) {
+                let tier_text = match tier {
+                    FyreLifecycleTemplateTier::LiveHead => "Tier 1 · Live <head> Template",
+                    FyreLifecycleTemplateTier::PersistedHead => "Tier 2 · Cached Origin Template",
+                    FyreLifecycleTemplateTier::AppBundled => "Tier 3 · App-Bundled Template",
+                    FyreLifecycleTemplateTier::BuiltIn => "Tier 4 · Built-In Fallback",
+                };
+                self.tier_badge.set_text(tier_text);
+
+                // Configure Overlay (floating card + scrim) vs Replace (full-screen cover)
+                match presentation {
+                    FyreLifecyclePresentation::Overlay | FyreLifecyclePresentation::Automatic => {
+                        self.overlay_container.remove_css_class("fyre-lifecycle-replace");
+                        self.overlay_container.add_css_class("fyre-lifecycle-scrim");
+                        self.surface_frame.add_css_class("fyre-lifecycle-card");
+                        self.surface_frame.set_halign(gtk4::Align::Center);
+                        self.surface_frame.set_valign(gtk4::Align::Center);
+                        self.surface_frame.set_hexpand(false);
+                        self.surface_frame.set_vexpand(false);
+                        self.surface_frame.set_size_request(460, -1);
+                    }
+                    FyreLifecyclePresentation::Replace => {
+                        self.overlay_container.remove_css_class("fyre-lifecycle-scrim");
+                        self.overlay_container.add_css_class("fyre-lifecycle-replace");
+                        self.surface_frame.remove_css_class("fyre-lifecycle-card");
+                        self.surface_frame.set_halign(gtk4::Align::Fill);
+                        self.surface_frame.set_valign(gtk4::Align::Fill);
+                        self.surface_frame.set_hexpand(true);
+                        self.surface_frame.set_vexpand(true);
+                        self.surface_frame.set_size_request(-1, -1);
+                    }
+                }
+
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.saturating_add(1).max(1);
+                let commit = RenderCommit {
+                    tab_id: session.tab_id,
+                    sequence: seq,
+                    timestamp_ns: 0,
+                    style_table: Vec::new(),
+                    ops: vec![fyre_bridge::RenderOp::ResetDocument { root: tpl.root.clone() }],
+                    diagnostics: Vec::new(),
+                };
+                self.template_store.reset_sequence_for_resync();
+                let _ = self.template_store.apply_commit(&commit);
+                self.reconciler.reconcile(
+                    &self.template_store,
+                    &[],
+                    session.reduced_motion,
+                    Some(&session.lifecycle_context),
+                    None,
+                );
+                self.last_sig = Some(sig);
+            }
+            self.overlay_container.set_visible(true);
+        } else {
+            self.overlay_container.set_visible(false);
+            self.last_sig = None;
+            if let Some(banner) = session.navigation.error_banner() {
+                let code_prefix = banner
+                    .status_code
+                    .map(|c| format!("HTTP {c} — "))
+                    .unwrap_or_default();
+                self.error_banner
+                    .set_title(&format!("{code_prefix}{}", banner.message));
+                self.error_banner.set_revealed(true);
+            } else {
+                self.error_banner.set_revealed(false);
+            }
+        }
+    }
+}

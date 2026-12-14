@@ -170,6 +170,48 @@ impl GtkAlignToken {
     }
 }
 
+/// Text alignment token mapped natively to `gtk4::Label` / `gtk4::TextView` / `gtk4::Entry`
+/// (GTK 4 CSS does not support the web `text-align` property).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GtkTextAlign {
+    Start,
+    Center,
+    End,
+    Justify,
+}
+
+impl GtkTextAlign {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "left" | "start" | "leading" => Some(Self::Start),
+            "center" | "middle" => Some(Self::Center),
+            "right" | "end" | "trailing" => Some(Self::End),
+            "justify" | "fill" => Some(Self::Justify),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_xalign(self) -> f32 {
+        match self {
+            Self::Start | Self::Justify => 0.0,
+            Self::Center => 0.5,
+            Self::End => 1.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_gtk_justification(self) -> gtk4::Justification {
+        match self {
+            Self::Start => gtk4::Justification::Left,
+            Self::Center => gtk4::Justification::Center,
+            Self::End => gtk4::Justification::Right,
+            Self::Justify => gtk4::Justification::Fill,
+        }
+    }
+}
+
 /// Resolved native GTK 4 + Libadwaita styling & widget properties produced from VSS + inline modifiers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedGtkStyle {
@@ -185,11 +227,16 @@ pub struct ResolvedGtkStyle {
     pub spacing: Option<i32>,
     pub width_request: Option<i32>,
     pub height_request: Option<i32>,
+    pub max_width: Option<i32>,
+    pub max_height: Option<i32>,
     pub hexpand: Option<bool>,
     pub vexpand: Option<bool>,
     pub halign: Option<GtkAlignToken>,
     pub valign: Option<GtkAlignToken>,
+    pub text_align: Option<GtkTextAlign>,
     pub opacity: Option<f64>,
+    pub transform_scale: Option<f64>,
+    pub transform_rotate_deg: Option<f64>,
     pub tooltip: Option<String>,
     pub sensitive: Option<bool>,
     pub visible: Option<bool>,
@@ -210,12 +257,23 @@ impl ResolvedGtkStyle {
     /// Compiles scoped GTK 4 CSS rule for `.fyre-n-<node_id>` (empty string if no CSS declarations).
     #[must_use]
     pub fn compile_scoped_css(&self, node_id: FyreNodeId) -> String {
-        if self.css_declarations.is_empty() {
+        let has_transform = self.transform_scale.is_some() || self.transform_rotate_deg.is_some();
+        if self.css_declarations.is_empty() && !has_transform {
             return String::new();
         }
         let mut out = format!(".fyre-n-{} {{\n", node_id.0);
         for (prop, val) in &self.css_declarations {
             let _ = writeln!(out, "  {prop}: {val};");
+        }
+        if has_transform {
+            let mut parts = Vec::with_capacity(2);
+            if let Some(s) = self.transform_scale {
+                parts.push(format!("scale({})", format_css_num(s)));
+            }
+            if let Some(deg) = self.transform_rotate_deg {
+                parts.push(format!("rotate({}deg)", format_css_num(deg)));
+            }
+            let _ = writeln!(out, "  transform: {};", parts.join(" "));
         }
         out.push_str("}\n");
         out
@@ -791,8 +849,10 @@ fn apply_builtin_modifier(
             Ok(())
         }
         "text_align" => {
-            let align = single_css_arg(args, "text align")?;
-            style.css_declarations.insert("text-align".into(), align);
+            let align = single_str_arg(args)?;
+            let parsed = GtkTextAlign::parse(align)
+                .ok_or_else(|| BuiltinModError::InvalidArgs(format!("unknown text_align '{align}'")))?;
+            style.text_align = Some(parsed);
             Ok(())
         }
         "text_decoration" => {
@@ -843,13 +903,13 @@ fn apply_builtin_modifier(
             Ok(())
         }
         "max_width" => {
-            let px = single_non_neg_px(args)?;
-            style.css_declarations.insert("max-width".into(), px);
+            let px = single_non_neg_i32(args)?;
+            style.max_width = Some(px);
             Ok(())
         }
         "max_height" => {
-            let px = single_non_neg_px(args)?;
-            style.css_declarations.insert("max-height".into(), px);
+            let px = single_non_neg_i32(args)?;
+            style.max_height = Some(px);
             Ok(())
         }
         "hexpand" => {
@@ -882,7 +942,6 @@ fn apply_builtin_modifier(
                 return Err(BuiltinModError::InvalidArgs("opacity must be in 0.0..=1.0".into()));
             }
             style.opacity = Some(n);
-            style.css_declarations.insert("opacity".into(), format_css_num(n));
             Ok(())
         }
         "tooltip" => {
@@ -912,22 +971,17 @@ fn apply_builtin_modifier(
         }
         "scale" => {
             let n = single_finite_f64(args)?;
-            style
-                .css_declarations
-                .insert("transform".into(), format!("scale({})", format_css_num(n)));
+            style.transform_scale = Some(n);
             Ok(())
         }
         "rotate" => {
             let deg = single_finite_f64(args)?;
-            style
-                .css_declarations
-                .insert("transform".into(), format!("rotate({}deg)", format_css_num(deg)));
+            style.transform_rotate_deg = Some(deg);
             Ok(())
         }
         "fill" => {
             let color = single_css_arg(args, "fill color")?;
-            style.shape_fill = Some(color.clone());
-            style.css_declarations.insert("background-color".into(), color);
+            style.shape_fill = Some(color);
             Ok(())
         }
         "stroke" => {
@@ -939,10 +993,7 @@ fn apply_builtin_modifier(
             if !width.is_finite() || width < 0.0 {
                 return Err(BuiltinModError::InvalidArgs("stroke width must be non-negative".into()));
             }
-            style.shape_stroke = Some((color.clone(), width));
-            style
-                .css_declarations
-                .insert("border".into(), format!("{}px solid {color}", format_css_num(width)));
+            style.shape_stroke = Some((color, width));
             Ok(())
         }
         "resizable" => {

@@ -466,3 +466,48 @@ fn depth_2000_iterative_wire_and_duplicate_id_dag_rejection() {
     let bad_wire = encode_render_commit(&dup_commit);
     assert_eq!(decode_render_commit(&bad_wire), Err(WireError::DuplicateNodeId(2)));
 }
+
+#[test]
+fn ffi_callbacks_catch_unwind_and_static_lifecycle_origin_is_real_url() {
+    let mut host = LocalVmlMockHost::default();
+    host.register_capability_id("fyre.panic_probe");
+    host.set_capability_hook(Some(Arc::new(|_, _, _| panic!("simulated capability panic"))));
+    host.set_native_function_hook(Some(Arc::new(|_, _, _, _| {
+        panic!("simulated native fn panic")
+    })));
+    host.register_route("/panic-route", |_, _| panic!("simulated dynamic route panic"));
+
+    // Panics inside FFI callbacks MUST be caught and NEVER unwind into Zig!
+    let cap_res = host
+        .invoke_capability("fyre.panic_probe", "boom", "{}")
+        .expect("caught capability panic returns error JSON");
+    assert!(cap_res.contains("panicked"), "unexpected cap result: {cap_res}");
+
+    let tab = host.create_tab(None);
+    let fn_res = host
+        .invoke_native_function(tab, FyreNodeId(1), "boom", "{}")
+        .expect("caught native fn panic returns error JSON");
+    assert!(fn_res.contains("panicked"), "unexpected fn result: {fn_res}");
+
+    host.navigate(tab, "https://showcase.fyre.local/panic-route");
+
+    // Static route `<head>` Tier-1 lifecycle templates MUST key under the real origin, NOT "local"
+    host.register_static_route(
+        "/lifecycle",
+        r#"<!doctype gtk+vml>
+        <vml>
+          <head>
+            <StatusPage template="error" presentation="replace" title="Real Origin Tier 1" />
+          </head>
+          <body><Text>Lifecycle Ready</Text></body>
+        </vml>"#,
+    );
+    host.navigate(tab, "https://showcase.fyre.local/lifecycle");
+    assert_eq!(host.lifecycle_templates().active_origin(), "https://showcase.fyre.local");
+    let (tpl, tier) = host
+        .lifecycle_templates()
+        .resolve(fyre_bridge::FyreLifecycleTemplateKind::Error)
+        .expect("resolved error template");
+    assert_eq!(tier, fyre_bridge::FyreLifecycleTemplateTier::LiveHead);
+    assert_eq!(tpl.root.attr("title"), Some("Real Origin Tier 1"));
+}

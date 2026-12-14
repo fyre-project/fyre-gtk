@@ -1,7 +1,7 @@
 //! Remote web font registration (`FyreFontRegistry`) and asynchronous media loading
 //! (`FyreImageLoader` + `<AsyncImage>` phases) (`SPEC.md` §8.2 & §10.1–§10.2).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -311,12 +311,16 @@ pub enum AsyncImagePhase {
     Failure(String),
 }
 
-/// Bounded in-memory LRU image loader with 4,096 px downsampling guard & `gdk::Texture` bridge.
+/// Bounded in-memory LRU image loader with 4,096 px downsampling guard, off-UI-thread async
+/// fetch/decode, & `gdk::Texture` bridge.
 pub struct FyreImageLoader {
     capacity: usize,
     max_dimension_px: u32,
     lru_order: Mutex<VecDeque<String>>,
     cache: Mutex<HashMap<String, CachedImage>>,
+    textures: Mutex<HashMap<String, gtk4::gdk::Texture>>,
+    failures: Mutex<HashMap<String, String>>,
+    in_flight: Mutex<HashSet<String>>,
     fetcher: RwLock<Option<Arc<dyn FyreImageResourceFetcher>>>,
 }
 
@@ -348,6 +352,9 @@ impl FyreImageLoader {
             max_dimension_px: max_dimension_px.max(64),
             lru_order: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
             cache: Mutex::new(HashMap::with_capacity(capacity.max(1))),
+            textures: Mutex::new(HashMap::with_capacity(capacity.max(1))),
+            failures: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashSet::new()),
             fetcher: RwLock::new(None),
         }
     }
@@ -371,6 +378,12 @@ impl FyreImageLoader {
         if let Ok(mut m) = self.cache.lock() {
             m.clear();
         }
+        if let Ok(mut t) = self.textures.lock() {
+            t.clear();
+        }
+        if let Ok(mut f) = self.failures.lock() {
+            f.clear();
+        }
     }
 
     /// Inserts a pre-decoded image into the bounded LRU cache.
@@ -381,11 +394,118 @@ impl FyreImageLoader {
             while order.len() >= self.capacity {
                 if let Some(evicted) = order.pop_front() {
                     map.remove(&evicted);
+                    if let Ok(mut texs) = self.textures.lock() {
+                        texs.remove(&evicted);
+                    }
                 }
             }
             order.push_back(key.clone());
             map.insert(key, image);
         }
+    }
+
+    /// Returns a cached pre-decoded `gdk::Texture` for `url`, decoding once if cached bytes exist.
+    #[must_use]
+    pub fn cached_gdk_texture(&self, url: &str, bytes: &[u8]) -> Option<gtk4::gdk::Texture> {
+        if let Ok(texs) = self.textures.lock()
+            && let Some(hit) = texs.get(url)
+        {
+            return Some(hit.clone());
+        }
+        let tex = Self::decode_gdk_texture(bytes)?;
+        if let Ok(mut texs) = self.textures.lock() {
+            texs.insert(url.to_owned(), tex.clone());
+        }
+        Some(tex)
+    }
+
+    /// Non-blocking image phase lookup for live GUI rendering: returns `Success` immediately on
+    /// cache hit, or spawns a background worker thread to fetch & decode the `gdk::Texture` off
+    /// the GTK main thread and schedules `on_ready` on the main loop once finished.
+    pub fn load_phase_async(
+        self: &Arc<Self>,
+        url: &str,
+        node_id: Option<FyreNodeId>,
+        diags: &mut Vec<FyreDiagnostic>,
+        on_ready: Option<Box<dyn FnOnce() + Send>>,
+    ) -> AsyncImagePhase {
+        let clean_url = match sanitize_url(url, true) {
+            Ok(u) => u,
+            Err(err) => {
+                let mut d = FyreDiagnostic::warning(
+                    diag_codes::ATTR_SANITIZED,
+                    format!("Rejected unsafe <AsyncImage> URL '{url}': {err}"),
+                );
+                if let Some(id) = node_id {
+                    d = d.with_node(id);
+                }
+                diags.push(d);
+                return AsyncImagePhase::Failure(err);
+            }
+        };
+
+        if let Ok(map) = self.cache.lock()
+            && let Some(hit) = map.get(&clean_url)
+        {
+            return AsyncImagePhase::Success(hit.clone());
+        }
+        if let Ok(fails) = self.failures.lock()
+            && let Some(err) = fails.get(&clean_url)
+        {
+            return AsyncImagePhase::Failure(err.clone());
+        }
+
+        let Some(fetcher) = self.fetcher.read().ok().and_then(|g| g.clone()) else {
+            return AsyncImagePhase::Empty;
+        };
+
+        // Coalesce concurrent requests for the same URL
+        let should_spawn = self
+            .in_flight
+            .lock()
+            .map(|mut set| set.insert(clean_url.clone()))
+            .unwrap_or(false);
+        if !should_spawn {
+            return AsyncImagePhase::Empty;
+        }
+
+        let loader = Arc::clone(self);
+        let url_owned = clean_url;
+        std::thread::spawn(move || {
+            match fetcher.fetch_image_data(&url_owned, MAX_FONT_BYTES) {
+                Ok(res) => {
+                    let (w, h) = sniff_image_dimensions(&res.data).unwrap_or((128, 128));
+                    let (clamped_w, clamped_h) = clamp_dimensions(w, h, loader.max_dimension_px);
+                    // Pre-decode GdkTexture off the GTK UI thread when possible
+                    if let Some(tex) = Self::decode_gdk_texture(&res.data)
+                        && let Ok(mut texs) = loader.textures.lock()
+                    {
+                        texs.insert(url_owned.clone(), tex);
+                    }
+                    let img = CachedImage {
+                        url: url_owned.clone(),
+                        bytes: res.data,
+                        width: clamped_w,
+                        height: clamped_h,
+                        mime_type: res.mime_type,
+                    };
+                    loader.insert_cached(img);
+                }
+                Err(err) => {
+                    if let Ok(mut fails) = loader.failures.lock() {
+                        fails.insert(url_owned.clone(), err);
+                    }
+                }
+            }
+            if let Ok(mut set) = loader.in_flight.lock() {
+                set.remove(&url_owned);
+            }
+            if let Some(cb) = on_ready {
+                gtk4::glib::idle_add_once(cb);
+            }
+        });
+
+        AsyncImagePhase::Empty
     }
 
     /// Loads `url` through `SafeAttributes` URL validation, LRU cache, and `FyreImageResourceFetcher`.

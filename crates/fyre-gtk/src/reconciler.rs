@@ -1,31 +1,42 @@
-//! Real GTK 4 + Libadwaita `FyreNodeID -> gtk4::Widget` Reconciler (`FyreGtkReconciler`).
+//! Real Incremental, Iterative GTK 4 + Libadwaita `FyreNodeID -> gtk4::Widget` Reconciler
+//! (`FyreGtkReconciler`).
 //!
-//! Translates live `FyreNodeStore` trees & atomic `RenderCommit` updates into native GTK 4 and
-//! Libadwaita widgets (55+ exact PascalCase tags), compiles scoped native CSS via
-//! `gtk4::CssProvider`, bridges all 13 WAI-ARIA attributes onto `gtk4::Accessible`,
-//! wires bidirectional focus (`grab_focus` + `EventControllerFocus` echo guard), hover
-//! (`EventControllerMotion`), key (`EventControllerKey`), scroll (`gtk4::Adjustment`),
-//! and publishes live bounding frames via `widget.compute_bounds()` into `GeometrySnapshot`.
+//! Guarantees:
+//! - True in-place incremental widget reuse keyed by `FyreNodeId` across incremental commits
+//!   (`!document_reset`), preserving widget identity, keyboard focus, text cursor position,
+//!   selection, open popovers/dropdowns, and scroll offsets.
+//! - 100% iterative subtree build & reconciliation (zero recursion, 2,000+ nesting depth safe).
+//! - Event-driven wakeup callback (`set_event_callback`) — zero 60 Hz polling loops or global
+//!   `EventControllerMotion` hover storms.
+//! - Post-allocation geometry & scroll command synchronization (`compute_bounds()` captures real
+//!   non-zero layout boxes once widgets are mapped/allocated).
+//! - Clean `Drop` removing `gtk4::CssProvider` from the display and iteratively unparenting deep
+//!   trees.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fyre_bridge::{
     FyreControlState, FyreDiagnostic, FyreInputEvent, FyreInteractionStates, FyreNodeId,
     FyreNodeKind, FyreRect, FyreScrollMetrics, GeometrySnapshot, diag_codes,
 };
 use gtk4::gdk;
+use gtk4::gio;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::a11y::{AriaMetadata, apply_aria_to_widget};
+use crate::a11y::{
+    AriaMetadata, announce_aria_live, apply_aria_relations_only, apply_aria_to_widget,
+};
 use crate::attributes::SafeAttributes;
 use crate::engine::OfflineLifecycleContext;
 use crate::media::{AsyncImagePhase, FyreImageLoader};
-use crate::modifiers::ResolvedGtkStyle;
+use crate::modifiers::{GtkTextAlign, ResolvedGtkStyle};
 use crate::registry::{FyreElementRegistry, TagLookupResult};
 use crate::store::{FyreNode, FyreNodeStore, PendingScrollCommand};
 
@@ -35,28 +46,215 @@ pub enum GtkReconcilerEvent {
     Input(FyreInputEvent),
     OfflineAction(String),
     NavigateHref { url: String, presentation: Option<String> },
+    /// Emitted when an off-UI-thread `<AsyncImage>` decode finishes and its node should refresh.
+    AsyncImageReady(FyreNodeId),
 }
 
-/// Live GTK 4 + Libadwaita reconciler maintaining a 1:1 `FyreNodeId -> gtk4::Widget` table,
-/// scoped `gtk4::CssProvider`, echo-guarded focus state, and queued widget events.
+static NEXT_RECONCILER_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static MAIN_THREAD_EMITTERS: RefCell<HashMap<u64, EventEmitter>> = RefCell::new(HashMap::new());
+}
+
+type EventCallbackSlot = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+
+#[derive(Clone)]
+struct EventEmitter {
+    queue: Rc<RefCell<Vec<GtkReconcilerEvent>>>,
+    suppress: Rc<Cell<bool>>,
+    notify_cb: EventCallbackSlot,
+    notify_scheduled: Rc<Cell<bool>>,
+}
+
+impl EventEmitter {
+    fn new(suppress: Rc<Cell<bool>>) -> Self {
+        Self {
+            queue: Rc::new(RefCell::new(Vec::new())),
+            suppress,
+            notify_cb: Rc::new(RefCell::new(None)),
+            notify_scheduled: Rc::new(Cell::new(false)),
+        }
+    }
+
+    fn emit(&self, ev: GtkReconcilerEvent) {
+        if self.suppress.get() {
+            return;
+        }
+        self.queue.borrow_mut().push(ev);
+        self.schedule_notify();
+    }
+
+    fn emit_unconditional(&self, ev: GtkReconcilerEvent) {
+        self.queue.borrow_mut().push(ev);
+        self.schedule_notify();
+    }
+
+    fn schedule_notify(&self) {
+        if self.notify_cb.borrow().is_none() || self.notify_scheduled.get() {
+            return;
+        }
+        self.notify_scheduled.set(true);
+        let cb_slot = Rc::clone(&self.notify_cb);
+        let sched = Rc::clone(&self.notify_scheduled);
+        glib::idle_add_local_once(move || {
+            sched.set(false);
+            if let Some(ref cb) = *cb_slot.borrow() {
+                cb();
+            }
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ShapeDrawSpec {
+    kind: String,
+    fill: gdk::RGBA,
+    stroke: Option<(gdk::RGBA, f64)>,
+    corner_radius: f64,
+}
+
+#[derive(Default)]
+enum NodeDynamicState {
+    #[default]
+    None,
+    Button {
+        offline_action: Rc<RefCell<Option<String>>>,
+    },
+    NavigationLink {
+        dest: Rc<RefCell<Option<String>>>,
+        presentation: Rc<RefCell<Option<String>>>,
+    },
+    Link {
+        valid_uri: Rc<RefCell<Option<String>>>,
+        presentation: Rc<RefCell<Option<String>>>,
+    },
+    Toggle {
+        switch: gtk4::Switch,
+        label: Option<gtk4::Label>,
+    },
+    Slider {
+        bounds: Rc<Cell<(f64, f64, f64)>>,
+    },
+    Stepper {
+        bounds: Rc<Cell<(f64, f64, f64)>>,
+    },
+    Picker {
+        options: Rc<RefCell<Vec<String>>>,
+    },
+    SearchBar {
+        last_emitted: Rc<RefCell<String>>,
+    },
+    TabView {
+        tab_keys: Rc<RefCell<Vec<String>>>,
+        tab_titles: Vec<String>,
+    },
+    List {
+        row_keys: Rc<RefCell<Vec<String>>>,
+        row_wrappers: Vec<gtk4::ListBoxRow>,
+    },
+    Shape {
+        spec: Rc<RefCell<ShapeDrawSpec>>,
+    },
+    Toast {
+        revealed: bool,
+        last_title: String,
+    },
+    AsyncImage {
+        phase_sig: String,
+    },
+    ActionRow {
+        prefix_icon: Option<gtk4::Image>,
+        prefix_icon_name: Option<String>,
+        child_slots: Vec<(FyreNodeId, bool)>,
+    },
+    HeaderBar {
+        title_widget: Option<gtk4::Widget>,
+        child_slots: Vec<(FyreNodeId, String)>,
+    },
+    NavigationSplitView {
+        sidebar_id: Option<FyreNodeId>,
+        content_id: Option<FyreNodeId>,
+    },
+    Grid {
+        columns: i32,
+    },
+    Table {
+        header_widgets: Vec<gtk4::Widget>,
+        col_titles: Vec<String>,
+        row_cells: Vec<Vec<FyreNodeId>>,
+    },
+    FlowBox {
+        wrappers: Vec<gtk4::FlowBoxChild>,
+    },
+}
+
+struct MountedNode {
+    widget: gtk4::Widget,
+    kind: FyreNodeKind,
+    tag: String,
+    last_version: u64,
+    last_style_version: u64,
+    mounted_children: Vec<FyreNodeId>,
+    applied_classes: Vec<String>,
+    has_focus_ctrl: bool,
+    has_motion_ctrl: bool,
+    has_key_ctrl: bool,
+    has_click_ctrl: bool,
+    on_click_event: Rc<RefCell<Option<String>>>,
+    on_hover_event: Rc<RefCell<Option<String>>>,
+    dynamic: NodeDynamicState,
+    header_labels: Vec<gtk4::Widget>,
+    inner_box: Option<gtk4::Box>,
+    spinner_requested: bool,
+}
+
+#[derive(Clone)]
+struct DeferredGeometryEntry {
+    node_id: FyreNodeId,
+    widget: gtk4::Widget,
+    text: String,
+}
+
+/// Live incremental GTK 4 + Libadwaita reconciler maintaining a persistent 1:1
+/// `FyreNodeId -> gtk4::Widget` table, scoped `gtk4::CssProvider`, `adw::ToastOverlay`,
+/// echo-guarded signals, post-allocation geometry sync, and queued widget events.
 pub struct FyreGtkReconciler {
+    reconciler_id: u64,
     root_container: gtk4::Box,
+    toast_overlay: adw::ToastOverlay,
+    content_box: gtk4::Box,
     css_provider: gtk4::CssProvider,
-    widgets: HashMap<FyreNodeId, gtk4::Widget>,
-    applied_classes: HashMap<FyreNodeId, Vec<String>>,
+    css_parse_errors: Rc<RefCell<Vec<String>>>,
+    nodes: HashMap<FyreNodeId, MountedNode>,
+    paint_order: Vec<FyreNodeId>,
     node_css: BTreeMap<FyreNodeId, String>,
+    css_dirty: bool,
     alert_dialogs: HashMap<FyreNodeId, adw::AlertDialog>,
-    event_queue: Rc<RefCell<Vec<GtkReconcilerEvent>>>,
+    last_announced: HashMap<FyreNodeId, String>,
+    announce_count: usize,
+    emitter: EventEmitter,
     suppress_signals: Rc<Cell<bool>>,
+    external_uri_launcher_enabled: Rc<Cell<bool>>,
     is_frozen_snapshot: bool,
+    last_document_generation: u64,
+    last_store_version: u64,
+    last_root_id: Option<FyreNodeId>,
+    last_focused_node: Option<FyreNodeId>,
+    last_reduced_motion: bool,
+    last_lifecycle_ctx: Option<OfflineLifecycleContext>,
+    pending_async_images: HashSet<FyreNodeId>,
+    post_layout_scheduled: Rc<Cell<bool>>,
+    deferred_geometry: Rc<RefCell<Vec<DeferredGeometryEntry>>>,
+    deferred_geometry_target: Rc<RefCell<Option<Arc<GeometrySnapshot>>>>,
+    deferred_scroll_cmds: Rc<RefCell<Vec<PendingScrollCommand>>>,
     registry: Arc<FyreElementRegistry>,
     image_loader: Arc<FyreImageLoader>,
     diagnostics: Vec<FyreDiagnostic>,
 }
 
 impl FyreGtkReconciler {
-    /// Creates a new [`FyreGtkReconciler`] attached to a fresh GTK 4 container and `CssProvider`.
-    /// Must be called on the GTK main thread after `gtk4::init()` / `adw::init()`.
+    /// Creates a new [`FyreGtkReconciler`] attached to a fresh GTK 4 container, `adw::ToastOverlay`,
+    /// and `gtk4::CssProvider`. Must be called on the GTK main thread after `gtk4::init()` / `adw::init()`.
     #[must_use]
     pub fn new(registry: Arc<FyreElementRegistry>, image_loader: Arc<FyreImageLoader>) -> Self {
         let root_container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -64,7 +262,29 @@ impl FyreGtkReconciler {
         root_container.set_vexpand(true);
         root_container.add_css_class("fyre-root-container");
 
+        let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        content_box.set_hexpand(true);
+        content_box.set_vexpand(true);
+
+        let toast_overlay = adw::ToastOverlay::new();
+        toast_overlay.set_hexpand(true);
+        toast_overlay.set_vexpand(true);
+        toast_overlay.set_child(Some(&content_box));
+        root_container.append(&toast_overlay);
+
         let css_provider = gtk4::CssProvider::new();
+        let css_parse_errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let errs = Rc::clone(&css_parse_errors);
+            css_provider.connect_parsing_error(move |_, section, err| {
+                errs.borrow_mut().push(format!(
+                    "{}:{}: {}",
+                    section.start_location().lines() + 1,
+                    section.start_location().line_chars() + 1,
+                    err.message()
+                ));
+            });
+        }
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
@@ -73,16 +293,81 @@ impl FyreGtkReconciler {
             );
         }
 
+        let suppress_signals = Rc::new(Cell::new(false));
+        let emitter = EventEmitter::new(Rc::clone(&suppress_signals));
+        let reconciler_id = NEXT_RECONCILER_ID.fetch_add(1, Ordering::Relaxed);
+        MAIN_THREAD_EMITTERS.with(|map| {
+            map.borrow_mut().insert(reconciler_id, emitter.clone());
+        });
+
+        let post_layout_scheduled = Rc::new(Cell::new(false));
+        let deferred_geometry: Rc<RefCell<Vec<DeferredGeometryEntry>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let deferred_geometry_target: Rc<RefCell<Option<Arc<GeometrySnapshot>>>> =
+            Rc::new(RefCell::new(None));
+        let deferred_scroll_cmds: Rc<RefCell<Vec<PendingScrollCommand>>> =
+            Rc::new(RefCell::new(Vec::new()));
+
+        // Hook GTK 4's `GdkFrameClock::after-paint` once on realize so post-allocation
+        // geometry & scroll commands run strictly AFTER GTK finishes `LAYOUT` + `PAINT`.
+        {
+            let pending = Rc::clone(&post_layout_scheduled);
+            let entries_rc = Rc::clone(&deferred_geometry);
+            let target_rc = Rc::clone(&deferred_geometry_target);
+            let cmds_rc = Rc::clone(&deferred_scroll_cmds);
+            root_container.connect_realize(move |root| {
+                if let Some(clock) = root.frame_clock() {
+                    let root_weak = root.downgrade();
+                    let pending_c = Rc::clone(&pending);
+                    let entries_c = Rc::clone(&entries_rc);
+                    let target_c = Rc::clone(&target_rc);
+                    let cmds_c = Rc::clone(&cmds_rc);
+                    clock.connect_after_paint(move |_| {
+                        if !pending_c.get() {
+                            return;
+                        }
+                        let Some(root_w) = root_weak.upgrade() else {
+                            return;
+                        };
+                        if root_w.height() <= 0 {
+                            return;
+                        }
+                        pending_c.set(false);
+                        flush_deferred_post_layout(&root_w, &entries_c, &target_c, &cmds_c);
+                    });
+                }
+            });
+        }
+
         Self {
+            reconciler_id,
             root_container,
+            toast_overlay,
+            content_box,
             css_provider,
-            widgets: HashMap::new(),
-            applied_classes: HashMap::new(),
+            css_parse_errors,
+            nodes: HashMap::new(),
+            paint_order: Vec::new(),
             node_css: BTreeMap::new(),
+            css_dirty: true,
             alert_dialogs: HashMap::new(),
-            event_queue: Rc::new(RefCell::new(Vec::new())),
-            suppress_signals: Rc::new(Cell::new(false)),
+            last_announced: HashMap::new(),
+            announce_count: 0,
+            emitter,
+            suppress_signals,
+            external_uri_launcher_enabled: Rc::new(Cell::new(true)),
             is_frozen_snapshot: false,
+            last_document_generation: u64::MAX,
+            last_store_version: u64::MAX,
+            last_root_id: None,
+            last_focused_node: None,
+            last_reduced_motion: false,
+            last_lifecycle_ctx: None,
+            pending_async_images: HashSet::new(),
+            post_layout_scheduled,
+            deferred_geometry,
+            deferred_geometry_target,
+            deferred_scroll_cmds,
             registry,
             image_loader,
             diagnostics: Vec::new(),
@@ -95,13 +380,37 @@ impl FyreGtkReconciler {
     }
 
     #[must_use]
+    pub fn toast_overlay(&self) -> &adw::ToastOverlay {
+        &self.toast_overlay
+    }
+
+    /// Presents a transient native Libadwaita toast on this reconciler's `adw::ToastOverlay`.
+    pub fn show_toast(&self, title: &str, timeout_secs: u32) {
+        let toast = adw::Toast::new(title);
+        toast.set_timeout(timeout_secs);
+        self.toast_overlay.add_toast(toast);
+    }
+
+    /// Installs an event-driven wakeup callback invoked via coalesced `glib::idle_add_local_once`
+    /// whenever a GTK widget signal or async image decode queues a [`GtkReconcilerEvent`].
+    pub fn set_event_callback<F: Fn() + 'static>(&mut self, callback: F) {
+        *self.emitter.notify_cb.borrow_mut() = Some(Box::new(callback));
+    }
+
+    /// Enables or disables launching external `http://`/`https://` URIs via `gtk4::UriLauncher`
+    /// on `<Link>` activation (useful to disable in automated GUI tests so no browser opens).
+    pub fn set_external_uri_launcher_enabled(&self, enabled: bool) {
+        self.external_uri_launcher_enabled.set(enabled);
+    }
+
+    #[must_use]
     pub fn widget(&self, node_id: FyreNodeId) -> Option<&gtk4::Widget> {
-        self.widgets.get(&node_id)
+        self.nodes.get(&node_id).map(|m| &m.widget)
     }
 
     #[must_use]
     pub fn widget_count(&self) -> usize {
-        self.widgets.len()
+        self.nodes.len()
     }
 
     #[must_use]
@@ -109,12 +418,29 @@ impl FyreGtkReconciler {
         self.alert_dialogs.get(&node_id)
     }
 
+    /// Returns any GTK 4 CSS parser warnings/errors captured by `gtk4::CssProvider`.
+    #[must_use]
+    pub fn css_parse_errors(&self) -> Vec<String> {
+        self.css_parse_errors.borrow().clone()
+    }
+
+    /// Number of `gtk4::Accessible::announce()` live-region calls emitted so far.
+    #[must_use]
+    pub const fn live_announce_count(&self) -> usize {
+        self.announce_count
+    }
+
+    /// Marks an `<AsyncImage>` node as dirty so the next `reconcile()` swaps it to its decoded phase.
+    pub fn mark_async_image_ready(&mut self, node_id: FyreNodeId) {
+        self.pending_async_images.insert(node_id);
+    }
+
     pub fn set_frozen_snapshot(&mut self, frozen: bool) {
         self.is_frozen_snapshot = frozen;
     }
 
     pub fn drain_events(&mut self) -> Vec<GtkReconcilerEvent> {
-        let mut raw = self.event_queue.borrow_mut();
+        let mut raw = self.emitter.queue.borrow_mut();
         if self.is_frozen_snapshot {
             if !raw.is_empty() {
                 self.diagnostics.push(FyreDiagnostic::warning(
@@ -142,9 +468,13 @@ impl FyreGtkReconciler {
         css
     }
 
-    /// Reconciles the entire [`FyreNodeStore`] onto live GTK 4 + Libadwaita widgets, updates
-    /// the `gtk4::CssProvider`, applies programmatic focus & scroll commands, and synchronizes
-    /// measured bounds into `geometry`.
+    /// Incrementally reconciles [`FyreNodeStore`] onto live GTK 4 + Libadwaita widgets in place.
+    ///
+    /// - On `RenderOp::ResetDocument` (`store.document_generation()` changed), iteratively tears
+    ///   down the prior tree and mounts the new document.
+    /// - On incremental commits (`document_generation` unchanged), reuses existing `gtk4::Widget`
+    ///   instances keyed by `FyreNodeId`, updating only dirty nodes and changed child lists.
+    /// - Schedules post-allocation geometry and scroll synchronization via `glib::idle_add_local_once`.
     pub fn reconcile(
         &mut self,
         store: &FyreNodeStore,
@@ -153,91 +483,426 @@ impl FyreGtkReconciler {
         lifecycle_ctx: Option<&OfflineLifecycleContext>,
         geometry: Option<&GeometrySnapshot>,
     ) {
+        self.reconcile_with_geometry_arc(
+            store,
+            scroll_commands,
+            reduced_motion,
+            lifecycle_ctx,
+            geometry,
+            None,
+        );
+    }
+
+    /// Identical to [`Self::reconcile`], additionally accepting an `Arc<GeometrySnapshot>` so
+    /// post-allocation `glib::idle_add_local_once` callbacks can publish real allocated bounds
+    /// after GTK completes its measure/allocate pass.
+    pub fn reconcile_with_geometry_arc(
+        &mut self,
+        store: &FyreNodeStore,
+        scroll_commands: &[PendingScrollCommand],
+        reduced_motion: bool,
+        lifecycle_ctx: Option<&OfflineLifecycleContext>,
+        geometry: Option<&GeometrySnapshot>,
+        geometry_arc: Option<Arc<GeometrySnapshot>>,
+    ) {
+        let doc_gen = store.document_generation();
+        let store_ver = store.version();
+        let root_id = store.root_id();
+        let focused_id = store.focused_node_id();
+        let owned_lc = lifecycle_ctx.cloned();
+        let document_reset = doc_gen != self.last_document_generation || root_id != self.last_root_id;
+        let lifecycle_changed = owned_lc != self.last_lifecycle_ctx;
+        let reduced_motion_changed = reduced_motion != self.last_reduced_motion;
+        let has_async_ready = !self.pending_async_images.is_empty();
+
+        // Fast O(1) no-op path when nothing changed at all
+        if !document_reset
+            && store_ver == self.last_store_version
+            && !lifecycle_changed
+            && !reduced_motion_changed
+            && !has_async_ready
+            && scroll_commands.is_empty()
+            && focused_id == self.last_focused_node
+        {
+            if let Some(geom) = geometry {
+                self.sync_geometry(store, geom);
+            }
+            return;
+        }
+
         self.suppress_signals.set(true);
 
-        while let Some(child) = self.root_container.first_child() {
-            self.root_container.remove(&child);
-        }
-        self.widgets.clear();
-        self.applied_classes.clear();
-        self.node_css.clear();
-        self.alert_dialogs.clear();
-
-        if let Some(root_id) = store.root_id()
-            && let Some(root_widget) = self.build_subtree(store, root_id, lifecycle_ctx)
-        {
-            self.root_container.append(&root_widget);
+        if document_reset {
+            self.teardown_all_iterative();
         }
 
-        // Apply compiled scoped CSS to GTK 4 CssProvider
-        let full_css = self.compiled_css();
-        self.css_provider.load_from_string(&full_css);
-
-        // Second pass for ARIA `labelled_by` / `described_by` relations across mounted widgets
-        self.apply_aria_relations(store);
-
-        // Programmatic focus (`RenderOp::SetFocus`) without triggering echo loop
-        if let Some(fid) = store.focused_node_id()
-            && let Some(w) = self.widgets.get(&fid)
-        {
-            w.grab_focus();
+        // Remove any nodes deleted from `store` during incremental updates
+        if !document_reset {
+            let stale_ids: Vec<FyreNodeId> = self
+                .nodes
+                .keys()
+                .copied()
+                .filter(|id| store.node(*id).is_none())
+                .collect();
+            for stale_id in stale_ids {
+                if let Some(mounted) = self.nodes.remove(&stale_id) {
+                    detach_from_parent(&mounted.widget);
+                }
+                if self.node_css.remove(&stale_id).is_some() {
+                    self.css_dirty = true;
+                }
+                self.alert_dialogs.remove(&stale_id);
+                self.last_announced.remove(&stale_id);
+            }
         }
 
-        // Programmatic scroll ops (`RenderOp::ScrollTo`, `RenderOp::ScrollIntoView`)
-        self.apply_scroll_commands(scroll_commands, reduced_motion);
+        // Iterative post-order reconciliation from `root_id` (2,000+ depth stack-safe!)
+        self.paint_order.clear();
+        let mut reachable: HashSet<FyreNodeId> = HashSet::new();
+        let mut any_aria_relation_dirty = document_reset;
 
-        // Live geometry sync (`widget.compute_bounds()` -> `GeometrySnapshot`)
+        if let Some(rid) = root_id {
+            let root_widget = self.reconcile_subtree_iterative(
+                store,
+                rid,
+                reduced_motion,
+                reduced_motion_changed,
+                lifecycle_ctx,
+                lifecycle_changed,
+                &mut reachable,
+                &mut any_aria_relation_dirty,
+            );
+            if let Some(rw) = root_widget {
+                if self.content_box.first_child().as_ref() != Some(&rw) {
+                    while let Some(child) = self.content_box.first_child() {
+                        self.content_box.remove(&child);
+                    }
+                    detach_from_parent(&rw);
+                    self.content_box.append(&rw);
+                }
+            } else {
+                while let Some(child) = self.content_box.first_child() {
+                    self.content_box.remove(&child);
+                }
+            }
+        } else {
+            while let Some(child) = self.content_box.first_child() {
+                self.content_box.remove(&child);
+            }
+        }
+
+        // Prune unreachable nodes (e.g., switched AsyncImage slot children)
+        let unreachable_ids: Vec<FyreNodeId> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|id| !reachable.contains(id))
+            .collect();
+        for uid in unreachable_ids {
+            if let Some(mounted) = self.nodes.remove(&uid) {
+                detach_from_parent(&mounted.widget);
+            }
+            if self.node_css.remove(&uid).is_some() {
+                self.css_dirty = true;
+            }
+            self.alert_dialogs.remove(&uid);
+            self.last_announced.remove(&uid);
+        }
+
+        // Reload GTK 4 CssProvider ONLY when scoped CSS actually changed
+        if self.css_dirty {
+            self.css_parse_errors.borrow_mut().clear();
+            let full_css = self.compiled_css();
+            self.css_provider.load_from_string(&full_css);
+            self.css_dirty = false;
+        }
+
+        // Second pass for ARIA `labelled_by` / `described_by` relations (relations only — NO announce spam!)
+        if any_aria_relation_dirty {
+            self.apply_aria_relations(store);
+        }
+
+        // Programmatic focus (`RenderOp::SetFocus`) only when focus target actually changed
+        if focused_id != self.last_focused_node {
+            if let Some(fid) = focused_id
+                && let Some(mounted) = self.nodes.get(&fid)
+            {
+                mounted.widget.grab_focus();
+            }
+            self.last_focused_node = focused_id;
+        }
+
+        // Immediate scroll & geometry sync (for headless/immediate callers)
+        if !scroll_commands.is_empty() {
+            self.apply_scroll_commands(scroll_commands, reduced_motion);
+        }
         if let Some(geom) = geometry {
             self.sync_geometry(store, geom);
         }
 
+        // Schedule post-allocation scroll & geometry sync after GTK finishes layout allocation!
+        self.schedule_post_layout_sync(store, scroll_commands, geometry_arc);
+
+        self.last_document_generation = doc_gen;
+        self.last_store_version = store_ver;
+        self.last_root_id = root_id;
+        self.last_reduced_motion = reduced_motion;
+        self.last_lifecycle_ctx = owned_lc;
+        self.pending_async_images.clear();
+
         self.suppress_signals.set(false);
     }
 
-    fn build_subtree(
+    fn teardown_all_iterative(&mut self) {
+        while let Some(child) = self.content_box.first_child() {
+            self.content_box.remove(&child);
+        }
+        // Iteratively detach all mounted children from deepest to shallowest via proper GTK
+        // container removal APIs (never raw `unparent()` on internal GTK children) so 2,000-depth
+        // teardown never overflows the C call stack and emits zero Gtk-CRITICAL warnings.
+        let ordered: Vec<FyreNodeId> = self.paint_order.drain(..).rev().collect();
+        for id in ordered {
+            if let Some(mounted) = self.nodes.remove(&id) {
+                detach_mounted_children(&mounted);
+            }
+        }
+        for (_, mounted) in self.nodes.drain() {
+            detach_mounted_children(&mounted);
+        }
+        self.node_css.clear();
+        self.alert_dialogs.clear();
+        self.last_announced.clear();
+        self.css_dirty = true;
+    }
+
+    /// 100% iterative two-phase DFS subtree reconciler (zero recursion; safe at 2,000+ depth).
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_subtree_iterative(
         &mut self,
         store: &FyreNodeStore,
-        node_id: FyreNodeId,
+        root_id: FyreNodeId,
+        reduced_motion: bool,
+        reduced_motion_changed: bool,
         lifecycle_ctx: Option<&OfflineLifecycleContext>,
+        lifecycle_changed: bool,
+        reachable: &mut HashSet<FyreNodeId>,
+        any_aria_relation_dirty: &mut bool,
     ) -> Option<gtk4::Widget> {
-        let node = store.node(node_id)?;
-
-        // Skip invisible head/template/FontFace nodes in the main layout box
-        if node.kind == FyreNodeKind::Element
-            && matches!(node.tag.as_str(), "head" | "meta" | "link" | "style" | "script" | "FontFace")
-        {
-            return None;
+        enum Work {
+            Enter(FyreNodeId),
+            Finish(FyreNodeId, Vec<FyreNodeId>, Option<AsyncImagePhase>),
         }
 
-        // Handle Text node directly
-        if node.kind == FyreNodeKind::Text {
-            let trimmed = node.text.trim();
-            if trimmed.is_empty() {
-                return None;
+        let mut stack = vec![Work::Enter(root_id)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Work::Enter(nid) => {
+                    let Some(node) = store.node(nid) else { continue };
+                    if is_invisible_head_node(node) {
+                        continue;
+                    }
+                    if node.kind == FyreNodeKind::Text && node.text.trim().is_empty() {
+                        continue;
+                    }
+
+                    self.paint_order.push(nid);
+                    reachable.insert(nid);
+
+                    // Determine which children should be reconciled for this node
+                    let (children_to_visit, async_phase) =
+                        self.select_children_for_node(store, node);
+                    stack.push(Work::Finish(nid, children_to_visit.clone(), async_phase));
+                    for cid in children_to_visit.into_iter().rev() {
+                        stack.push(Work::Enter(cid));
+                    }
+                }
+                Work::Finish(nid, planned_children, async_phase) => {
+                    let Some(node) = store.node(nid) else { continue };
+                    // Keep only children that actually produced a mounted widget
+                    let mounted_child_ids: Vec<FyreNodeId> = planned_children
+                        .into_iter()
+                        .filter(|cid| self.nodes.contains_key(cid))
+                        .collect();
+
+                    let async_forced = self.pending_async_images.contains(&nid);
+                    let existing_matches = self
+                        .nodes
+                        .get(&nid)
+                        .is_some_and(|m| m.kind == node.kind && m.tag == node.tag);
+
+                    if existing_matches {
+                        let needs_update = {
+                            let m = &self.nodes[&nid];
+                            m.last_version != node.version
+                                || m.last_style_version != node.style_version
+                                || m.mounted_children != mounted_child_ids
+                                || (lifecycle_changed && node.attr("context").is_some())
+                                || (reduced_motion_changed && node.tag == "Spinner")
+                                || async_forced
+                                || async_phase.as_ref().is_some_and(|p| {
+                                    if let NodeDynamicState::AsyncImage { ref phase_sig } = m.dynamic
+                                    {
+                                        *phase_sig != async_phase_signature(p)
+                                    } else {
+                                        true
+                                    }
+                                })
+                        };
+
+                        if needs_update {
+                            self.update_node_in_place(
+                                store,
+                                node,
+                                &mounted_child_ids,
+                                async_phase,
+                                reduced_motion,
+                                lifecycle_ctx,
+                            );
+                            *any_aria_relation_dirty = true;
+                        }
+                    } else {
+                        // Old mismatched widget (if any) must be cleaned up first
+                        if let Some(old) = self.nodes.remove(&nid) {
+                            detach_mounted_children(&old);
+                            detach_from_parent(&old.widget);
+                        }
+                        self.create_node_mounted(
+                            store,
+                            node,
+                            &mounted_child_ids,
+                            async_phase,
+                            reduced_motion,
+                            lifecycle_ctx,
+                        );
+                        *any_aria_relation_dirty = true;
+                    }
+                }
             }
+        }
+
+        self.nodes.get(&root_id).map(|m| m.widget.clone())
+    }
+
+    fn select_children_for_node(
+        &mut self,
+        store: &FyreNodeStore,
+        node: &FyreNode,
+    ) -> (Vec<FyreNodeId>, Option<AsyncImagePhase>) {
+        if node.kind == FyreNodeKind::Text {
+            return (Vec::new(), None);
+        }
+        if node.kind == FyreNodeKind::Fragment || matches!(node.tag.as_str(), "vml" | "body") {
+            return (node.child_ids.clone(), None);
+        }
+        if self.registry.has_custom_builder(&node.tag) {
+            return (node.child_ids.clone(), None);
+        }
+        match node.tag.as_str() {
+            // Leaf text / control widgets do not mount child GTK widgets
+            "Text" | "Label" | "Heading" | "Title" | "Badge" | "Button" | "Link"
+            | "NavigationLink" | "Banner" | "Toast" | "Toggle" | "SwitchRow" | "Checkbox"
+            | "Slider" | "Stepper" | "Picker" | "TextField" | "SecureField" | "TextEditor"
+            | "SearchBar" | "ColorPicker" | "DatePicker" | "ProgressView" | "Gauge"
+            | "Spinner" | "Spacer" | "Divider" | "Dialog" | "Canvas" | "Rectangle"
+            | "RoundedRectangle" | "Circle" | "Capsule" | "Image" => (Vec::new(), None),
+            "Table" => {
+                // Visit TableRow cells directly so cell widgets are built bottom-up
+                let mut cells = Vec::new();
+                for &cid in &node.child_ids {
+                    if let Some(row) = store.node(cid)
+                        && row.tag == "TableRow"
+                    {
+                        cells.extend(row.child_ids.iter().copied());
+                    }
+                }
+                (cells, None)
+            }
+            "AsyncImage" => {
+                let src = node.attr("src").unwrap_or("");
+                let mut diags = Vec::new();
+                let phase = if self.emitter.notify_cb.borrow().is_some() {
+                    let rec_id = self.reconciler_id;
+                    let nid = node.id;
+                    self.image_loader.load_phase_async(
+                        src,
+                        Some(nid),
+                        &mut diags,
+                        Some(Box::new(move || {
+                            MAIN_THREAD_EMITTERS.with(|map| {
+                                if let Some(emitter) = map.borrow().get(&rec_id).cloned() {
+                                    emitter.emit_unconditional(GtkReconcilerEvent::AsyncImageReady(nid));
+                                }
+                            });
+                        })),
+                    )
+                } else {
+                    self.image_loader.load_phase(src, Some(node.id), &mut diags)
+                };
+                self.diagnostics.extend(diags);
+                let slot_name = match &phase {
+                    AsyncImagePhase::Empty => "phase.empty",
+                    AsyncImagePhase::Success(_) => "phase.success",
+                    AsyncImagePhase::Failure(_) => "phase.failure",
+                };
+                let slot_children = find_slot_child(store, node, slot_name)
+                    .into_iter()
+                    .collect();
+                (slot_children, Some(phase))
+            }
+            _ => (node.child_ids.clone(), None),
+        }
+    }
+
+    fn create_node_mounted(
+        &mut self,
+        store: &FyreNodeStore,
+        node: &FyreNode,
+        child_ids: &[FyreNodeId],
+        async_phase: Option<AsyncImagePhase>,
+        reduced_motion: bool,
+        lifecycle_ctx: Option<&OfflineLifecycleContext>,
+    ) {
+        let child_widgets: Vec<gtk4::Widget> = child_ids
+            .iter()
+            .filter_map(|cid| self.nodes.get(cid).map(|m| m.widget.clone()))
+            .collect();
+
+        // 1. Text node
+        if node.kind == FyreNodeKind::Text {
             let lbl = gtk4::Label::new(Some(&node.text));
             lbl.set_wrap(true);
             lbl.set_xalign(0.0);
             let w: gtk4::Widget = lbl.upcast();
-            self.widgets.insert(node.id, w.clone());
-            return Some(w);
+            self.nodes.insert(
+                node.id,
+                MountedNode::new(w, node, Vec::new(), NodeDynamicState::None),
+            );
+            return;
         }
 
-        // Handle Fragment or `<body>` / `<vml>` container
+        // 2. Fragment / <vml> / <body>
         if node.kind == FyreNodeKind::Fragment || matches!(node.tag.as_str(), "vml" | "body") {
             let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             vbox.set_hexpand(true);
-            for &cid in &node.child_ids {
-                if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                    vbox.append(&cw);
-                }
-            }
+            reconcile_box_children(&vbox, &[], &child_widgets);
             let w: gtk4::Widget = vbox.upcast();
-            self.widgets.insert(node.id, w.clone());
-            return Some(w);
+            let mut mounted = MountedNode::new(w.clone(), node, child_ids.to_vec(), NodeDynamicState::None);
+            if node.tag == "body" {
+                let (resolved_style, mod_diags) = self.registry.modifier_engine().resolve_node_style(
+                    node.id,
+                    &node.tag,
+                    &node.attributes,
+                    &node.resolved_styles,
+                    node.inline_style(),
+                );
+                self.diagnostics.extend(mod_diags);
+                self.apply_common_widget_props(store, node, &mut mounted, &resolved_style, None);
+            }
+            self.nodes.insert(node.id, mounted);
+            return;
         }
 
-        // Resolve VSS + inline modifiers
+        // 3. Resolve VSS + inline modifiers
         let (resolved_style, mod_diags) = self.registry.modifier_engine().resolve_node_style(
             node.id,
             &node.tag,
@@ -247,65 +912,239 @@ impl FyreGtkReconciler {
         );
         self.diagnostics.extend(mod_diags);
 
-        // Verify exact case-sensitive tag lookup (`FYRE-TAG-001` / `FYRE-TAG-002`)
+        // 4. Case-sensitive tag lookup (`FYRE-TAG-001` / `FYRE-TAG-002`)
         let lookup = self.registry.lookup(&node.tag);
         let default_aria_role = match &lookup {
             TagLookupResult::Registered(spec) => Some(spec.default_aria_role.clone()),
             TagLookupResult::CasingMismatch { .. } | TagLookupResult::Unknown => {
                 self.diagnostics.push(self.registry.unknown_tag_diagnostic(node));
-                // Transparent child fallback: do NOT apply unknown parent's modifiers to children (`SPEC.md` §5.4)
+                // Transparent fallback: do NOT apply unknown parent's modifiers (`SPEC.md` §5.4)
                 let neutral = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        neutral.append(&cw);
-                    }
-                }
+                reconcile_box_children(&neutral, &[], &child_widgets);
                 let w: gtk4::Widget = neutral.upcast();
-                self.widgets.insert(node.id, w.clone());
-                return Some(w);
+                self.nodes.insert(
+                    node.id,
+                    MountedNode::new(w, node, child_ids.to_vec(), NodeDynamicState::None),
+                );
+                return;
             }
         };
 
-        // Check custom fault-isolated builder first (`FYRE-VIEW-001`)
-        if self.registry.has_custom_builder(&node.tag) {
-            let mut built_children = Vec::new();
-            for &cid in &node.child_ids {
-                if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                    built_children.push(cw);
+        // 5. Fault-isolated custom view builder (`FYRE-VIEW-001`)
+        if self.registry.has_custom_builder(&node.tag)
+            && let Some(res) = self.registry.invoke_custom_builder(node, &child_widgets)
+        {
+            let widget = match res {
+                Ok(w) => w,
+                Err(diag) => {
+                    self.diagnostics.push(diag);
+                    gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast()
                 }
-            }
-            if let Some(res) = self.registry.invoke_custom_builder(node, &built_children) {
-                let widget = match res {
-                    Ok(w) => w,
-                    Err(diag) => {
-                        self.diagnostics.push(diag);
-                        // Fault-isolated empty placeholder preserving sibling integrity
-                        gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast()
-                    }
-                };
-                self.apply_common_widget_props(node, &widget, &resolved_style, default_aria_role.as_deref());
-                self.widgets.insert(node.id, widget.clone());
-                return Some(widget);
-            }
+            };
+            let mut mounted =
+                MountedNode::new(widget, node, child_ids.to_vec(), NodeDynamicState::None);
+            self.apply_common_widget_props(
+                store,
+                node,
+                &mut mounted,
+                &resolved_style,
+                default_aria_role.as_deref(),
+            );
+            self.nodes.insert(node.id, mounted);
+            return;
         }
 
-        // Build built-in GTK 4 / Libadwaita widget
-        let widget = self.build_builtin_widget(store, node, &resolved_style, lifecycle_ctx);
-        self.apply_common_widget_props(node, &widget, &resolved_style, default_aria_role.as_deref());
-        self.widgets.insert(node.id, widget.clone());
-        Some(widget)
+        // 6. Built-in GTK 4 + Libadwaita widget creation
+        let mut mounted = self.create_builtin_mounted(
+            store,
+            node,
+            child_ids,
+            &child_widgets,
+            &resolved_style,
+            async_phase,
+            reduced_motion,
+            lifecycle_ctx,
+        );
+        self.apply_common_widget_props(
+            store,
+            node,
+            &mut mounted,
+            &resolved_style,
+            default_aria_role.as_deref(),
+        );
+        self.nodes.insert(node.id, mounted);
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn build_builtin_widget(
+    fn update_node_in_place(
         &mut self,
         store: &FyreNodeStore,
         node: &FyreNode,
-        style: &ResolvedGtkStyle,
+        child_ids: &[FyreNodeId],
+        async_phase: Option<AsyncImagePhase>,
+        reduced_motion: bool,
         lifecycle_ctx: Option<&OfflineLifecycleContext>,
-    ) -> gtk4::Widget {
+    ) {
+        let child_widgets: Vec<gtk4::Widget> = child_ids
+            .iter()
+            .filter_map(|cid| self.nodes.get(cid).map(|m| m.widget.clone()))
+            .collect();
+
+        // Remove temporarily so we can borrow `&mut self` freely without aliasing `self.nodes`
+        let Some(mut mounted) = self.nodes.remove(&node.id) else {
+            return;
+        };
+
+        // 1. Text node
+        if node.kind == FyreNodeKind::Text {
+            if let Some(lbl) = mounted.widget.downcast_ref::<gtk4::Label>()
+                && lbl.text().as_str() != node.text
+            {
+                lbl.set_text(&node.text);
+            }
+            mounted.last_version = node.version;
+            mounted.last_style_version = node.style_version;
+            self.nodes.insert(node.id, mounted);
+            return;
+        }
+
+        // 2. Fragment / <vml> / <body>
+        if node.kind == FyreNodeKind::Fragment || matches!(node.tag.as_str(), "vml" | "body") {
+            if let Some(vbox) = mounted.widget.downcast_ref::<gtk4::Box>()
+                && mounted.mounted_children != child_ids
+            {
+                reconcile_box_children(vbox, &[], &child_widgets);
+                mounted.mounted_children = child_ids.to_vec();
+            }
+            if node.tag == "body" && mounted.last_style_version != node.style_version {
+                let (resolved_style, mod_diags) = self.registry.modifier_engine().resolve_node_style(
+                    node.id,
+                    &node.tag,
+                    &node.attributes,
+                    &node.resolved_styles,
+                    node.inline_style(),
+                );
+                self.diagnostics.extend(mod_diags);
+                self.apply_common_widget_props(store, node, &mut mounted, &resolved_style, None);
+            }
+            mounted.last_version = node.version;
+            mounted.last_style_version = node.style_version;
+            self.nodes.insert(node.id, mounted);
+            return;
+        }
+
+        let style_dirty = mounted.last_style_version != node.style_version;
+        let lookup = self.registry.lookup(&node.tag);
+        let default_aria_role = match &lookup {
+            TagLookupResult::Registered(spec) => Some(spec.default_aria_role.clone()),
+            TagLookupResult::CasingMismatch { .. } | TagLookupResult::Unknown => {
+                if let Some(neutral) = mounted.widget.downcast_ref::<gtk4::Box>()
+                    && mounted.mounted_children != child_ids
+                {
+                    reconcile_box_children(neutral, &[], &child_widgets);
+                    mounted.mounted_children = child_ids.to_vec();
+                }
+                mounted.last_version = node.version;
+                mounted.last_style_version = node.style_version;
+                self.nodes.insert(node.id, mounted);
+                return;
+            }
+        };
+
+        // Custom builders must be re-invoked if their own node or child list changed
+        if self.registry.has_custom_builder(&node.tag) {
+            let (resolved_style, mod_diags) = self.registry.modifier_engine().resolve_node_style(
+                node.id,
+                &node.tag,
+                &node.attributes,
+                &node.resolved_styles,
+                node.inline_style(),
+            );
+            self.diagnostics.extend(mod_diags);
+            if let Some(res) = self.registry.invoke_custom_builder(node, &child_widgets) {
+                let new_w = match res {
+                    Ok(w) => w,
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast()
+                    }
+                };
+                detach_from_parent(&mounted.widget);
+                mounted.widget = new_w;
+                mounted.applied_classes.clear();
+                mounted.has_focus_ctrl = false;
+                mounted.has_motion_ctrl = false;
+                mounted.has_key_ctrl = false;
+                mounted.has_click_ctrl = false;
+            }
+            mounted.mounted_children = child_ids.to_vec();
+            self.apply_common_widget_props(
+                store,
+                node,
+                &mut mounted,
+                &resolved_style,
+                default_aria_role.as_deref(),
+            );
+            mounted.last_version = node.version;
+            mounted.last_style_version = node.style_version;
+            self.nodes.insert(node.id, mounted);
+            return;
+        }
+
+        // Resolve style (only needed when style_dirty or shape/image/box props need it)
+        let (resolved_style, mod_diags) = self.registry.modifier_engine().resolve_node_style(
+            node.id,
+            &node.tag,
+            &node.attributes,
+            &node.resolved_styles,
+            node.inline_style(),
+        );
+        self.diagnostics.extend(mod_diags);
+
+        self.update_builtin_in_place(
+            store,
+            node,
+            &mut mounted,
+            child_ids,
+            &child_widgets,
+            &resolved_style,
+            async_phase,
+            reduced_motion,
+            lifecycle_ctx,
+        );
+
+        if style_dirty || mounted.last_version != node.version {
+            self.apply_common_widget_props(
+                store,
+                node,
+                &mut mounted,
+                &resolved_style,
+                default_aria_role.as_deref(),
+            );
+        }
+
+        mounted.last_version = node.version;
+        mounted.last_style_version = node.style_version;
+        self.nodes.insert(node.id, mounted);
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn create_builtin_mounted(
+        &mut self,
+        store: &FyreNodeStore,
+        node: &FyreNode,
+        child_ids: &[FyreNodeId],
+        child_widgets: &[gtk4::Widget],
+        style: &ResolvedGtkStyle,
+        async_phase: Option<AsyncImagePhase>,
+        reduced_motion: bool,
+        lifecycle_ctx: Option<&OfflineLifecycleContext>,
+    ) -> MountedNode {
         let safe = SafeAttributes::new(&node.attributes, Some(node.id));
         let mut attr_diags = Vec::new();
+        let mut header_labels: Vec<gtk4::Widget> = Vec::new();
+        let mut inner_box: Option<gtk4::Box> = None;
+        let mut dynamic = NodeDynamicState::None;
+        let mut spinner_requested = false;
 
         let widget: gtk4::Widget = match node.tag.as_str() {
             "VStack" | "Form" | "Section" => {
@@ -322,13 +1161,9 @@ impl FyreGtkReconciler {
                     let lbl = gtk4::Label::new(Some(hdr));
                     lbl.add_css_class("heading");
                     lbl.set_xalign(0.0);
-                    vbox.append(&lbl);
+                    header_labels.push(lbl.upcast());
                 }
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        vbox.append(&cw);
-                    }
-                }
+                reconcile_box_children(&vbox, &header_labels, child_widgets);
                 vbox.upcast()
             }
             "HStack" => {
@@ -339,24 +1174,12 @@ impl FyreGtkReconciler {
                 if safe.presence_bool("homogeneous") {
                     hbox.set_homogeneous(true);
                 }
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        hbox.append(&cw);
-                    }
-                }
+                reconcile_box_children(&hbox, &[], child_widgets);
                 hbox.upcast()
             }
             "ZStack" => {
                 let overlay = gtk4::Overlay::new();
-                for (idx, &cid) in node.child_ids.iter().enumerate() {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        if idx == 0 {
-                            overlay.set_child(Some(&cw));
-                        } else {
-                            overlay.add_overlay(&cw);
-                        }
-                    }
-                }
+                reconcile_overlay_children(&overlay, child_widgets);
                 overlay.upcast()
             }
             "Grid" => {
@@ -369,44 +1192,50 @@ impl FyreGtkReconciler {
                 if safe.presence_bool("homogeneous") {
                     grid.set_column_homogeneous(true);
                 }
-                let mut cell_idx = 0i32;
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        let col = cell_idx % cols;
-                        let row = cell_idx / cols;
-                        grid.attach(&cw, col, row, 1, 1);
-                        cell_idx += 1;
-                    }
+                for (cell_idx, cw) in child_widgets.iter().enumerate() {
+                    detach_from_parent(cw);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let idx = cell_idx as i32;
+                    grid.attach(cw, idx % cols, idx / cols, 1, 1);
                 }
+                dynamic = NodeDynamicState::Grid { columns: cols };
                 grid.upcast()
             }
             "FlowBox" => {
                 let flow = gtk4::FlowBox::new();
                 flow.set_selection_mode(gtk4::SelectionMode::None);
-                flow.set_row_spacing(safe.non_negative_i32("rowSpacing", 8, &mut attr_diags).unsigned_abs());
-                flow.set_column_spacing(safe.non_negative_i32("columnSpacing", 8, &mut attr_diags).unsigned_abs());
+                flow.set_row_spacing(
+                    safe.non_negative_i32("rowSpacing", 8, &mut attr_diags).unsigned_abs(),
+                );
+                flow.set_column_spacing(
+                    safe.non_negative_i32("columnSpacing", 8, &mut attr_diags).unsigned_abs(),
+                );
                 if node.attr("maxChildrenPerLine").is_some() {
                     let max_c = safe.non_negative_i32("maxChildrenPerLine", 4, &mut attr_diags).max(1);
                     flow.set_max_children_per_line(max_c.unsigned_abs());
                 }
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        flow.insert(&cw, -1);
-                    }
+                let mut wrappers = Vec::with_capacity(child_widgets.len());
+                for cw in child_widgets {
+                    detach_from_parent(cw);
+                    let fbc = gtk4::FlowBoxChild::new();
+                    fbc.set_child(Some(cw));
+                    flow.insert(&fbc, -1);
+                    wrappers.push(fbc);
                 }
+                dynamic = NodeDynamicState::FlowBox { wrappers };
                 flow.upcast()
             }
             "Clamp" => {
                 let clamp = adw::Clamp::new();
-                let max_sz = safe.non_negative_i32("maximumSize", 680, &mut attr_diags).max(120);
+                let max_sz = style
+                    .max_width
+                    .unwrap_or_else(|| safe.non_negative_i32("maximumSize", 680, &mut attr_diags))
+                    .max(120);
                 clamp.set_maximum_size(max_sz);
                 let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        inner.append(&cw);
-                    }
-                }
+                reconcile_box_children(&inner, &[], child_widgets);
                 clamp.set_child(Some(&inner));
+                inner_box = Some(inner);
                 clamp.upcast()
             }
             "Card" => {
@@ -414,23 +1243,8 @@ impl FyreGtkReconciler {
                 card.add_css_class("card");
                 card.set_margin_top(4);
                 card.set_margin_bottom(4);
-                if let Some(title) = node.attr("title") {
-                    let lbl = gtk4::Label::new(Some(title));
-                    lbl.add_css_class("title-4");
-                    lbl.set_xalign(0.0);
-                    card.append(&lbl);
-                }
-                if let Some(sub) = node.attr("subtitle") {
-                    let lbl = gtk4::Label::new(Some(sub));
-                    lbl.add_css_class("dim-label");
-                    lbl.set_xalign(0.0);
-                    card.append(&lbl);
-                }
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        card.append(&cw);
-                    }
-                }
+                build_card_headers(node, &mut header_labels);
+                reconcile_box_children(&card, &header_labels, child_widgets);
                 card.upcast()
             }
             "PreferencesGroup" => {
@@ -441,10 +1255,9 @@ impl FyreGtkReconciler {
                 if let Some(desc) = node.attr("description") {
                     group.set_description(Some(desc));
                 }
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        group.add(&cw);
-                    }
+                for cw in child_widgets {
+                    detach_from_parent(cw);
+                    group.add(cw);
                 }
                 group.upcast()
             }
@@ -456,36 +1269,40 @@ impl FyreGtkReconciler {
                 if let Some(sub) = node.attr("subtitle") {
                     row.set_subtitle(sub);
                 }
-                if let Some(icon) = node.attr("icon") {
+                let (prefix_icon, prefix_icon_name) = if let Some(icon) = node.attr("icon") {
                     let img = gtk4::Image::from_icon_name(icon);
                     row.add_prefix(&img);
-                }
-                for &cid in &node.child_ids {
+                    (Some(img), Some(icon.to_owned()))
+                } else {
+                    (None, None)
+                };
+                let mut child_slots = Vec::with_capacity(child_ids.len());
+                for (&cid, cw) in child_ids.iter().zip(child_widgets.iter()) {
                     let is_prefix = store
                         .node(cid)
                         .and_then(|c| c.attr("template"))
                         .is_some_and(|t| t == "prefix");
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        if is_prefix {
-                            row.add_prefix(&cw);
-                        } else {
-                            row.add_suffix(&cw);
-                        }
+                    detach_from_parent(cw);
+                    if is_prefix {
+                        row.add_prefix(cw);
+                    } else {
+                        row.add_suffix(cw);
                     }
+                    child_slots.push((cid, is_prefix));
                 }
-                if safe.presence_bool("activatable") {
-                    row.set_activatable(true);
-                    let q = Rc::clone(&self.event_queue);
-                    let sup = Rc::clone(&self.suppress_signals);
-                    let nid = node.id;
-                    row.connect_activated(move |_| {
-                        if !sup.get() {
-                            q.borrow_mut().push(GtkReconcilerEvent::Input(
-                                FyreInputEvent::Activate { node_id: nid },
-                            ));
-                        }
-                    });
-                }
+                row.set_activatable(safe.presence_bool("activatable"));
+                let emitter = self.emitter.clone();
+                let nid = node.id;
+                row.connect_activated(move |_| {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Activate {
+                        node_id: nid,
+                    }));
+                });
+                dynamic = NodeDynamicState::ActionRow {
+                    prefix_icon,
+                    prefix_icon_name,
+                    child_slots,
+                };
                 row.upcast()
             }
             "SwitchRow" => {
@@ -500,20 +1317,20 @@ impl FyreGtkReconciler {
                     .control_state
                     .as_ref()
                     .and_then(FyreControlState::as_checked)
-                    .unwrap_or_else(|| safe.explicit_bool("isOn", safe.presence_bool("active")));
+                    .unwrap_or_else(|| {
+                        safe.explicit_bool(
+                            "isOn",
+                            safe.explicit_bool("checked", safe.presence_bool("active")),
+                        )
+                    });
                 row.set_active(active);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 row.connect_active_notify(move |sw| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::Checked(sw.is_active()),
-                            },
-                        ));
-                    }
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::Checked(sw.is_active()),
+                    }));
                 });
                 row.upcast()
             }
@@ -525,17 +1342,29 @@ impl FyreGtkReconciler {
                 if let Some(sub) = node.attr("subtitle") {
                     row.set_subtitle(sub);
                 }
+                for cw in child_widgets {
+                    detach_from_parent(cw);
+                    row.add_row(cw);
+                }
+                let attr_expanded = if node.attr("isExpanded").is_some() {
+                    safe.explicit_bool("isExpanded", false)
+                } else {
+                    safe.presence_bool("expanded")
+                };
                 let expanded = node
                     .control_state
                     .as_ref()
                     .and_then(FyreControlState::as_checked)
-                    .unwrap_or_else(|| safe.explicit_bool("isExpanded", safe.presence_bool("expanded")));
+                    .map_or(attr_expanded, |c| c || attr_expanded);
                 row.set_expanded(expanded);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        row.add_row(&cw);
-                    }
-                }
+                let emitter = self.emitter.clone();
+                let nid = node.id;
+                row.connect_expanded_notify(move |r| {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::Checked(r.is_expanded()),
+                    }));
+                });
                 row.upcast()
             }
             "StatusPage" | "ContentUnavailableView" => {
@@ -549,87 +1378,124 @@ impl FyreGtkReconciler {
                 if let Some(icon) = node.attr("icon").or_else(|| node.attr("iconName")) {
                     page.set_icon_name(Some(icon));
                 }
-                if !node.child_ids.is_empty() {
+                if !child_widgets.is_empty() {
                     let child_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
                     child_box.set_halign(gtk4::Align::Center);
-                    for &cid in &node.child_ids {
-                        if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                            child_box.append(&cw);
-                        }
-                    }
+                    reconcile_box_children(&child_box, &[], child_widgets);
                     page.set_child(Some(&child_box));
+                    inner_box = Some(child_box);
                 }
                 page.upcast()
             }
-            "Banner" | "Toast" => {
-                let title = node.attr("title").map(str::to_owned).unwrap_or_else(|| store.text_content(node.id));
+            "Banner" => {
+                let title = node
+                    .attr("title")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| store.text_content(node.id));
                 let banner = adw::Banner::new(&title);
                 if let Some(btn_lbl) = node.attr("buttonLabel") {
                     banner.set_button_label(Some(btn_lbl));
                 }
                 banner.set_revealed(safe.explicit_bool("revealed", true));
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 banner.connect_button_clicked(move |_| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::Activate { node_id: nid },
-                        ));
-                    }
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Activate {
+                        node_id: nid,
+                    }));
                 });
                 banner.upcast()
             }
+            "Toast" => {
+                let title = node
+                    .attr("title")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| store.text_content(node.id));
+                let revealed = safe.explicit_bool("revealed", true);
+                if revealed && !title.is_empty() {
+                    let toast = adw::Toast::new(&title);
+                    if let Some(btn_lbl) = node.attr("buttonLabel") {
+                        toast.set_button_label(Some(btn_lbl));
+                    }
+                    let timeout = safe.non_negative_i32("timeout", 4, &mut attr_diags).unsigned_abs();
+                    toast.set_timeout(timeout);
+                    let emitter = self.emitter.clone();
+                    let nid = node.id;
+                    toast.connect_button_clicked(move |_| {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Activate {
+                            node_id: nid,
+                        }));
+                    });
+                    self.toast_overlay.add_toast(toast);
+                }
+                dynamic = NodeDynamicState::Toast { revealed, last_title: title };
+                let anchor = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                anchor.set_visible(false);
+                anchor.upcast()
+            }
             "HeaderBar" => {
                 let bar = adw::HeaderBar::new();
+                let mut title_widget: Option<gtk4::Widget> = None;
                 if let Some(title) = node.attr("title") {
                     let tw = adw::WindowTitle::new(title, node.attr("subtitle").unwrap_or(""));
                     bar.set_title_widget(Some(&tw));
+                    title_widget = Some(tw.upcast());
                 }
-                for &cid in &node.child_ids {
-                    let slot = store.node(cid).and_then(|c| c.attr("template")).unwrap_or("end");
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        match slot {
-                            "start" => bar.pack_start(&cw),
-                            "title" => bar.set_title_widget(Some(&cw)),
-                            _ => bar.pack_end(&cw),
+                let mut child_slots = Vec::with_capacity(child_ids.len());
+                for (&cid, cw) in child_ids.iter().zip(child_widgets.iter()) {
+                    let slot = store
+                        .node(cid)
+                        .and_then(|c| c.attr("template"))
+                        .unwrap_or("end")
+                        .to_owned();
+                    detach_from_parent(cw);
+                    match slot.as_str() {
+                        "start" => bar.pack_start(cw),
+                        "title" => {
+                            bar.set_title_widget(Some(cw));
+                            title_widget = Some(cw.clone());
                         }
+                        _ => bar.pack_end(cw),
                     }
+                    child_slots.push((cid, slot));
                 }
+                dynamic = NodeDynamicState::HeaderBar { title_widget, child_slots };
                 bar.upcast()
             }
             "NavigationStack" => {
                 let nav = adw::NavigationView::new();
                 let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        content.append(&cw);
-                    }
-                }
+                reconcile_box_children(&content, &[], child_widgets);
                 let page = adw::NavigationPage::new(&content, node.attr("title").unwrap_or("Fyre"));
                 nav.push(&page);
+                inner_box = Some(content);
                 nav.upcast()
             }
             "NavigationSplitView" => {
                 let split = adw::NavigationSplitView::new();
+                let mut sidebar_id = None;
+                let mut content_id = None;
                 let mut sidebar_w = None;
                 let mut content_w = None;
-                for (idx, &cid) in node.child_ids.iter().enumerate() {
+                for (idx, (&cid, cw)) in child_ids.iter().zip(child_widgets.iter()).enumerate() {
                     let slot = store.node(cid).and_then(|c| c.attr("template"));
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        if slot == Some("sidebar") || (slot.is_none() && idx == 0) {
-                            sidebar_w = Some(cw);
-                        } else {
-                            content_w = Some(cw);
-                        }
+                    if slot == Some("sidebar") || (slot.is_none() && idx == 0) {
+                        sidebar_id = Some(cid);
+                        sidebar_w = Some(cw.clone());
+                    } else {
+                        content_id = Some(cid);
+                        content_w = Some(cw.clone());
                     }
                 }
                 if let Some(sw) = sidebar_w {
+                    detach_from_parent(&sw);
                     split.set_sidebar(Some(&adw::NavigationPage::new(&sw, "Sidebar")));
                 }
                 if let Some(cw) = content_w {
+                    detach_from_parent(&cw);
                     split.set_content(Some(&adw::NavigationPage::new(&cw, "Content")));
                 }
+                dynamic = NodeDynamicState::NavigationSplitView { sidebar_id, content_id };
                 split.upcast()
             }
             "NavigationLink" => {
@@ -640,32 +1506,35 @@ impl FyreGtkReconciler {
                     .unwrap_or_else(|| store.text_content(node.id));
                 let btn = gtk4::Button::with_label(&label_text);
                 btn.add_css_class("flat");
-                let dest = safe.safe_url("destination", false, &mut attr_diags)
-                    .or_else(|| safe.safe_url("href", false, &mut attr_diags));
-                let pres = node.attr("presentation").map(str::to_owned);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let dest = Rc::new(RefCell::new(
+                    safe.safe_url("destination", false, &mut attr_diags)
+                        .or_else(|| safe.safe_url("href", false, &mut attr_diags)),
+                ));
+                let pres = Rc::new(RefCell::new(node.attr("presentation").map(str::to_owned)));
+                let emitter = self.emitter.clone();
                 let nid = node.id;
+                let dest_c = Rc::clone(&dest);
+                let pres_c = Rc::clone(&pres);
                 btn.connect_clicked(move |_| {
-                    if !sup.get() {
-                        if let Some(ref url) = dest {
-                            q.borrow_mut().push(GtkReconcilerEvent::NavigateHref {
-                                url: url.clone(),
-                                presentation: pres.clone(),
-                            });
-                        } else {
-                            q.borrow_mut().push(GtkReconcilerEvent::Input(
-                                FyreInputEvent::Activate { node_id: nid },
-                            ));
-                        }
+                    if let Some(ref url) = *dest_c.borrow() {
+                        emitter.emit(GtkReconcilerEvent::NavigateHref {
+                            url: url.clone(),
+                            presentation: pres_c.borrow().clone(),
+                        });
+                    } else {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Activate {
+                            node_id: nid,
+                        }));
                     }
                 });
+                dynamic = NodeDynamicState::NavigationLink { dest, presentation: pres };
                 btn.upcast()
             }
             "TabView" => {
                 let notebook = gtk4::Notebook::new();
-                let mut tab_ids = Vec::new();
-                for &cid in &node.child_ids {
+                let mut tab_keys = Vec::new();
+                let mut tab_titles = Vec::new();
+                for (&cid, cw) in child_ids.iter().zip(child_widgets.iter()) {
                     let title = store
                         .node(cid)
                         .and_then(|c| c.attr("title").or_else(|| c.attr("id")))
@@ -676,46 +1545,40 @@ impl FyreGtkReconciler {
                         .and_then(|c| c.attr("id"))
                         .unwrap_or(&title)
                         .to_owned();
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        let tab_lbl = gtk4::Label::new(Some(&title));
-                        notebook.append_page(&cw, Some(&tab_lbl));
-                        tab_ids.push(tab_key);
-                    }
+                    detach_from_parent(cw);
+                    let tab_lbl = gtk4::Label::new(Some(&title));
+                    notebook.append_page(cw, Some(&tab_lbl));
+                    tab_keys.push(tab_key);
+                    tab_titles.push(title);
                 }
                 if let Some(sel) = node
                     .control_state
                     .as_ref()
                     .and_then(FyreControlState::as_first_selection)
                     .or_else(|| node.attr("selection"))
-                    && let Some(pos) = tab_ids.iter().position(|id| id == sel)
+                    && let Some(pos) = tab_keys.iter().position(|id| id == sel)
                 {
                     #[allow(clippy::cast_possible_truncation)]
                     notebook.set_current_page(Some(pos as u32));
                 }
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let keys_rc = Rc::new(RefCell::new(tab_keys));
+                let keys_c = Rc::clone(&keys_rc);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 notebook.connect_switch_page(move |_, _, page_num| {
-                    if !sup.get()
-                        && let Some(key) = tab_ids.get(page_num as usize)
-                    {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::single_selection(key.clone()),
-                            },
-                        ));
+                    if let Some(key) = keys_c.borrow().get(page_num as usize).cloned() {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                            node_id: nid,
+                            state: FyreControlState::single_selection(key),
+                        }));
                     }
                 });
+                dynamic = NodeDynamicState::TabView { tab_keys: keys_rc, tab_titles };
                 notebook.upcast()
             }
             "Tab" => {
                 let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        vbox.append(&cw);
-                    }
-                }
+                reconcile_box_children(&vbox, &[], child_widgets);
                 vbox.upcast()
             }
             "ScrollView" => {
@@ -723,12 +1586,9 @@ impl FyreGtkReconciler {
                 sw.set_hexpand(true);
                 sw.set_vexpand(true);
                 let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        inner.append(&cw);
-                    }
-                }
+                reconcile_box_children(&inner, &[], child_widgets);
                 sw.set_child(Some(&inner));
+                inner_box = Some(inner);
                 sw.upcast()
             }
             "List" => {
@@ -740,11 +1600,41 @@ impl FyreGtkReconciler {
                     _ => gtk4::SelectionMode::Single,
                 };
                 list.set_selection_mode(mode);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        list.append(&cw);
-                    }
+                let mut keys = Vec::with_capacity(child_ids.len());
+                let mut wrappers = Vec::with_capacity(child_ids.len());
+                for (idx, (&cid, cw)) in child_ids.iter().zip(child_widgets.iter()).enumerate() {
+                    let key = list_row_key(store, cid, idx);
+                    keys.push(key);
+                    let row = wrap_list_box_row(cw);
+                    list.append(&row);
+                    wrappers.push(row);
                 }
+                if let Some(sel) = node
+                    .control_state
+                    .as_ref()
+                    .and_then(FyreControlState::as_first_selection)
+                    .or_else(|| node.attr("selection"))
+                    && let Some(pos) = keys.iter().position(|k| k == sel)
+                    && let Some(row) = wrappers.get(pos)
+                {
+                    list.select_row(Some(row));
+                }
+                let keys_rc = Rc::new(RefCell::new(keys));
+                let keys_c = Rc::clone(&keys_rc);
+                let emitter = self.emitter.clone();
+                let nid = node.id;
+                list.connect_row_selected(move |_, row_opt| {
+                    if let Some(row) = row_opt
+                        && let Ok(idx) = usize::try_from(row.index())
+                        && let Some(key) = keys_c.borrow().get(idx).cloned()
+                    {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                            node_id: nid,
+                            state: FyreControlState::single_selection(key),
+                        }));
+                    }
+                });
+                dynamic = NodeDynamicState::List { row_keys: keys_rc, row_wrappers: wrappers };
                 list.upcast()
             }
             "Table" => {
@@ -752,45 +1642,14 @@ impl FyreGtkReconciler {
                 grid.set_row_spacing(6);
                 grid.set_column_spacing(12);
                 grid.add_css_class("fyre-table");
-                let mut col_idx = 0i32;
-                let mut row_idx = 1i32;
-                for &cid in &node.child_ids {
-                    let Some(child) = store.node(cid) else { continue };
-                    if child.tag == "TableColumn" {
-                        if col_idx >= 16 {
-                            self.diagnostics.push(
-                                FyreDiagnostic::warning(
-                                    diag_codes::VIEW_CONSTRAINT,
-                                    "Table exceeded 16 column display cap; truncating extra columns.",
-                                )
-                                .with_node(node.id),
-                            );
-                            continue;
-                        }
-                        let hdr = gtk4::Label::new(Some(child.attr("title").unwrap_or("")));
-                        hdr.add_css_class("heading");
-                        hdr.set_xalign(0.0);
-                        grid.attach(&hdr, col_idx, 0, 1, 1);
-                        col_idx += 1;
-                    } else if child.tag == "TableRow" {
-                        for (c_i, &cell_id) in child.child_ids.iter().enumerate() {
-                            if let Some(cw) = self.build_subtree(store, cell_id, lifecycle_ctx) {
-                                #[allow(clippy::cast_possible_truncation)]
-                                grid.attach(&cw, c_i as i32, row_idx, 1, 1);
-                            }
-                        }
-                        row_idx += 1;
-                    }
-                }
+                let (header_widgets, col_titles, row_cells) =
+                    self.populate_table_grid(&grid, store, node);
+                dynamic = NodeDynamicState::Table { header_widgets, col_titles, row_cells };
                 grid.upcast()
             }
             "TableColumn" | "TableRow" | "TableCell" => {
                 let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        hbox.append(&cw);
-                    }
-                }
+                reconcile_box_children(&hbox, &[], child_widgets);
                 hbox.upcast()
             }
             "GroupBox" => {
@@ -800,29 +1659,36 @@ impl FyreGtkReconciler {
                 inner.set_margin_bottom(8);
                 inner.set_margin_start(8);
                 inner.set_margin_end(8);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        inner.append(&cw);
-                    }
-                }
+                reconcile_box_children(&inner, &[], child_widgets);
                 frame.set_child(Some(&inner));
+                inner_box = Some(inner);
                 frame.upcast()
             }
             "DisclosureGroup" => {
                 let exp = gtk4::Expander::new(node.attr("label"));
+                let attr_expanded = if node.attr("isExpanded").is_some() {
+                    safe.explicit_bool("isExpanded", false)
+                } else {
+                    safe.presence_bool("expanded")
+                };
                 let expanded = node
                     .control_state
                     .as_ref()
                     .and_then(FyreControlState::as_checked)
-                    .unwrap_or_else(|| safe.explicit_bool("isExpanded", safe.presence_bool("expanded")));
+                    .map_or(attr_expanded, |c| c || attr_expanded);
                 exp.set_expanded(expanded);
                 let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        inner.append(&cw);
-                    }
-                }
+                reconcile_box_children(&inner, &[], child_widgets);
                 exp.set_child(Some(&inner));
+                inner_box = Some(inner);
+                let emitter = self.emitter.clone();
+                let nid = node.id;
+                exp.connect_expanded_notify(move |e| {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::Checked(e.is_expanded()),
+                    }));
+                });
                 exp.upcast()
             }
             "Dialog" => {
@@ -836,11 +1702,12 @@ impl FyreGtkReconciler {
                 if let Some(h) = heading {
                     let lbl = gtk4::Label::new(Some(h));
                     lbl.add_css_class("title-3");
-                    placeholder.append(&lbl);
+                    header_labels.push(lbl.upcast());
                 }
                 if let Some(b) = body {
-                    placeholder.append(&gtk4::Label::new(Some(b)));
+                    header_labels.push(gtk4::Label::new(Some(b)).upcast());
                 }
+                reconcile_box_children(&placeholder, &header_labels, &[]);
                 placeholder.upcast()
             }
             "Modal" => {
@@ -850,32 +1717,20 @@ impl FyreGtkReconciler {
                 if let Some(title) = node.attr("title") {
                     let lbl = gtk4::Label::new(Some(title));
                     lbl.add_css_class("title-3");
-                    modal_box.append(&lbl);
+                    header_labels.push(lbl.upcast());
                 }
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        modal_box.append(&cw);
-                    }
-                }
+                reconcile_box_children(&modal_box, &header_labels, child_widgets);
                 modal_box.upcast()
             }
             "Popover" | "Menu" => {
                 let menu_btn = gtk4::MenuButton::new();
-                if let Some(lbl) = node.attr("label") {
-                    menu_btn.set_label(lbl);
-                }
-                if let Some(icon) = node.attr("icon") {
-                    menu_btn.set_icon_name(icon);
-                }
+                apply_menu_button_chrome(&menu_btn, node);
                 let pop = gtk4::Popover::new();
                 let pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        pop_box.append(&cw);
-                    }
-                }
+                reconcile_box_children(&pop_box, &[], child_widgets);
                 pop.set_child(Some(&pop_box));
                 menu_btn.set_popover(Some(&pop));
+                inner_box = Some(pop_box);
                 menu_btn.upcast()
             }
             "Spacer" => {
@@ -907,120 +1762,117 @@ impl FyreGtkReconciler {
                 if safe.presence_bool("selectable") {
                     lbl.set_selectable(true);
                 }
-                match node.tag.as_str() {
-                    "Heading" | "Title" => {
-                        let lvl = node.attr("level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
-                        let cls = match lvl {
-                            1 => "title-1",
-                            2 => "title-2",
-                            3 => "title-3",
-                            _ => "title-4",
-                        };
-                        lbl.add_css_class(cls);
-                    }
-                    "Badge" => {
-                        lbl.add_css_class("fyre-badge");
-                        if let Some(v) = node.attr("variant") {
-                            lbl.add_css_class(v);
-                        }
-                    }
-                    _ => {}
-                }
+                apply_label_tag_classes(&lbl, node);
                 lbl.upcast()
             }
             "Button" => {
-                let text = node
-                    .attr("label")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| store.text_content(node.id));
-                let btn = if let Some(icon) = node.attr("icon") {
-                    if text.is_empty() {
-                        gtk4::Button::from_icon_name(icon)
-                    } else {
-                        let b = gtk4::Button::new();
-                        let hb = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                        hb.append(&gtk4::Image::from_icon_name(icon));
-                        hb.append(&gtk4::Label::new(Some(&text)));
-                        b.set_child(Some(&hb));
-                        b
-                    }
-                } else {
-                    gtk4::Button::with_label(&text)
-                };
-                match node.attr("variant").unwrap_or("") {
-                    "suggested" | "primary" => btn.add_css_class("suggested-action"),
-                    "destructive" | "danger" => btn.add_css_class("destructive-action"),
-                    "flat" => btn.add_css_class("flat"),
-                    "pill" => btn.add_css_class("pill"),
-                    _ => {}
-                }
-                let offline_action = node.attr("action").map(str::to_owned);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let btn = gtk4::Button::new();
+                apply_button_chrome(&btn, store, node);
+                let offline_action = Rc::new(RefCell::new(node.attr("action").map(str::to_owned)));
+                let act_c = Rc::clone(&offline_action);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 btn.connect_clicked(move |_| {
-                    if !sup.get() {
-                        if let Some(ref act) = offline_action {
-                            q.borrow_mut().push(GtkReconcilerEvent::OfflineAction(act.clone()));
-                        } else {
-                            q.borrow_mut().push(GtkReconcilerEvent::Input(
-                                FyreInputEvent::Activate { node_id: nid },
-                            ));
-                        }
+                    if let Some(ref act) = *act_c.borrow() {
+                        emitter.emit(GtkReconcilerEvent::OfflineAction(act.clone()));
+                    } else {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Activate {
+                            node_id: nid,
+                        }));
                     }
                 });
+                dynamic = NodeDynamicState::Button { offline_action };
                 btn.upcast()
             }
             "Link" => {
-                let uri = safe
-                    .safe_url("destination", false, &mut attr_diags)
-                    .or_else(|| safe.safe_url("href", false, &mut attr_diags))
-                    .or_else(|| safe.safe_url("uri", false, &mut attr_diags))
-                    .unwrap_or_else(|| "https://fyre.dev".to_owned());
+                let valid_uri_opt = resolve_link_url(&safe, &mut attr_diags);
+                let display_uri = valid_uri_opt.as_deref().unwrap_or("");
                 let label_text = node
                     .attr("label")
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
                         let txt = store.text_content(node.id);
-                        if txt.is_empty() { uri.clone() } else { txt }
+                        if txt.is_empty() {
+                            display_uri.to_owned()
+                        } else {
+                            txt
+                        }
                     });
-                let link = gtk4::LinkButton::with_label(&uri, &label_text);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let link = gtk4::LinkButton::with_label(display_uri, &label_text);
+                let valid_uri = Rc::new(RefCell::new(valid_uri_opt));
+                let presentation = Rc::new(RefCell::new(node.attr("presentation").map(str::to_owned)));
+                let uri_c = Rc::clone(&valid_uri);
+                let pres_c = Rc::clone(&presentation);
+                let launch_enabled = Rc::clone(&self.external_uri_launcher_enabled);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
-                link.connect_activate_link(move |_| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::Activate { node_id: nid },
-                        ));
+                link.connect_activate_link(move |btn| {
+                    let uri_opt = uri_c.borrow().clone();
+                    let Some(uri) = uri_opt else {
+                        // Unsafe URL (e.g. `javascript:`) blocked cleanly!
+                        return glib::Propagation::Stop;
+                    };
+                    if let Some(internal_path) = extract_internal_route(&uri) {
+                        emitter.emit(GtkReconcilerEvent::NavigateHref {
+                            url: internal_path,
+                            presentation: pres_c.borrow().clone(),
+                        });
+                    } else {
+                        if launch_enabled.get() {
+                            let win = btn
+                                .root()
+                                .and_then(|r| r.downcast::<gtk4::Window>().ok());
+                            gtk4::UriLauncher::new(&uri).launch(
+                                win.as_ref(),
+                                gio::Cancellable::NONE,
+                                |_| {},
+                            );
+                        }
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Activate {
+                            node_id: nid,
+                        }));
                     }
-                    gtk4::glib::Propagation::Stop
+                    glib::Propagation::Stop
                 });
+                dynamic = NodeDynamicState::Link { valid_uri, presentation };
                 link.upcast()
             }
             "Toggle" => {
                 let sw = gtk4::Switch::new();
-                let is_on = node
-                    .control_state
-                    .as_ref()
-                    .and_then(FyreControlState::as_checked)
-                    .unwrap_or_else(|| safe.explicit_bool("isOn", safe.presence_bool("active")));
+                sw.set_valign(gtk4::Align::Center);
+                let is_on = read_toggle_checked(node, &safe);
                 sw.set_active(is_on);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 sw.connect_state_set(move |_, state| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::Checked(state),
-                            },
-                        ));
-                    }
-                    gtk4::glib::Propagation::Proceed
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::Checked(state),
+                    }));
+                    glib::Propagation::Proceed
                 });
-                sw.upcast()
+                let label_text = node
+                    .attr("label")
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let t = store.text_content(node.id);
+                        (!t.trim().is_empty()).then_some(t)
+                    });
+                if let Some(txt) = label_text {
+                    let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                    hbox.set_valign(gtk4::Align::Center);
+                    let lbl = gtk4::Label::new(Some(&txt));
+                    lbl.set_xalign(0.0);
+                    lbl.set_valign(gtk4::Align::Center);
+                    hbox.append(&lbl);
+                    hbox.append(&sw);
+                    dynamic = NodeDynamicState::Toggle { switch: sw, label: Some(lbl) };
+                    hbox.upcast()
+                } else {
+                    dynamic = NodeDynamicState::Toggle { switch: sw.clone(), label: None };
+                    sw.upcast()
+                }
             }
             "Checkbox" => {
                 let lbl = node
@@ -1034,28 +1886,22 @@ impl FyreGtkReconciler {
                     .and_then(FyreControlState::as_checked)
                     .unwrap_or_else(|| safe.presence_bool("checked"));
                 cb.set_active(checked);
-                if safe.presence_bool("inconsistent") {
-                    cb.set_inconsistent(true);
-                }
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                cb.set_inconsistent(safe.presence_bool("inconsistent"));
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 cb.connect_toggled(move |c| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::Checked(c.is_active()),
-                            },
-                        ));
-                    }
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::Checked(c.is_active()),
+                    }));
                 });
                 cb.upcast()
             }
             "Slider" => {
                 let (min_v, max_v) = safe.closed_range(0.0, 100.0, &mut attr_diags);
                 let step = safe.finite_f64("step", 1.0, &mut attr_diags).max(0.01);
-                let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, min_v, max_v, step);
+                let scale =
+                    gtk4::Scale::with_range(gtk4::Orientation::Horizontal, min_v, max_v, step);
                 scale.set_hexpand(true);
                 let val = node
                     .control_state
@@ -1064,24 +1910,23 @@ impl FyreGtkReconciler {
                     .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
                     .clamp(min_v, max_v);
                 scale.set_value(val);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let bounds = Rc::new(Cell::new((min_v, max_v, step)));
+                let bounds_c = Rc::clone(&bounds);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 scale.connect_value_changed(move |sc| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::numeric_with_bounds(
-                                    sc.value(),
-                                    Some(min_v),
-                                    Some(max_v),
-                                    Some(step),
-                                ),
-                            },
-                        ));
-                    }
+                    let (lo, hi, st) = bounds_c.get();
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::numeric_with_bounds(
+                            sc.value(),
+                            Some(lo),
+                            Some(hi),
+                            Some(st),
+                        ),
+                    }));
                 });
+                dynamic = NodeDynamicState::Slider { bounds };
                 scale.upcast()
             }
             "Stepper" => {
@@ -1095,31 +1940,27 @@ impl FyreGtkReconciler {
                     .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
                     .clamp(min_v, max_v);
                 spin.set_value(val);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let bounds = Rc::new(Cell::new((min_v, max_v, step)));
+                let bounds_c = Rc::clone(&bounds);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 spin.connect_value_changed(move |sp| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::numeric_with_bounds(
-                                    sp.value(),
-                                    Some(min_v),
-                                    Some(max_v),
-                                    Some(step),
-                                ),
-                            },
-                        ));
-                    }
+                    let (lo, hi, st) = bounds_c.get();
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::numeric_with_bounds(
+                            sp.value(),
+                            Some(lo),
+                            Some(hi),
+                            Some(st),
+                        ),
+                    }));
                 });
+                dynamic = NodeDynamicState::Stepper { bounds };
                 spin.upcast()
             }
             "Picker" => {
-                let options: Vec<String> = node
-                    .attr("options")
-                    .map(|raw| raw.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
-                    .unwrap_or_default();
+                let options = parse_picker_options(node);
                 let refs: Vec<&str> = options.iter().map(String::as_str).collect();
                 let dd = gtk4::DropDown::from_strings(&refs);
                 if let Some(sel) = node
@@ -1132,21 +1973,19 @@ impl FyreGtkReconciler {
                     #[allow(clippy::cast_possible_truncation)]
                     dd.set_selected(idx as u32);
                 }
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let opts_rc = Rc::new(RefCell::new(options));
+                let opts_c = Rc::clone(&opts_rc);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 dd.connect_selected_notify(move |d| {
-                    if !sup.get()
-                        && let Some(opt) = options.get(d.selected() as usize)
-                    {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::single_selection(opt.clone()),
-                            },
-                        ));
+                    if let Some(opt) = opts_c.borrow().get(d.selected() as usize).cloned() {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                            node_id: nid,
+                            state: FyreControlState::single_selection(opt),
+                        }));
                     }
                 });
+                dynamic = NodeDynamicState::Picker { options: opts_rc };
                 dd.upcast()
             }
             "TextField" => {
@@ -1161,18 +2000,13 @@ impl FyreGtkReconciler {
                     .or_else(|| node.attr("value"))
                     .unwrap_or("");
                 entry.set_text(val);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 entry.connect_changed(move |e| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::text(e.text().to_string()),
-                            },
-                        ));
-                    }
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::text(e.text().to_string()),
+                    }));
                 });
                 entry.upcast()
             }
@@ -1189,18 +2023,13 @@ impl FyreGtkReconciler {
                     .or_else(|| node.attr("value"))
                     .unwrap_or("");
                 pw.set_text(val);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 pw.connect_changed(move |e| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::text(e.text().to_string()),
-                            },
-                        ));
-                    }
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::text(e.text().to_string()),
+                    }));
                 });
                 pw.upcast()
             }
@@ -1216,19 +2045,14 @@ impl FyreGtkReconciler {
                     .unwrap_or_else(|| store.text_content(node.id));
                 let buf = tv.buffer();
                 buf.set_text(&val);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 buf.connect_changed(move |b| {
-                    if !sup.get() {
-                        let txt = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::text(txt),
-                            },
-                        ));
-                    }
+                    let txt = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::text(txt),
+                    }));
                 });
                 tv.upcast()
             }
@@ -1244,19 +2068,40 @@ impl FyreGtkReconciler {
                     .or_else(|| node.attr("value"))
                     .unwrap_or("");
                 se.set_text(val);
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
-                let nid = node.id;
-                se.connect_search_changed(move |e| {
-                    if !sup.get() {
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
+                let last_emitted = Rc::new(RefCell::new(val.to_owned()));
+                // Wire immediate `connect_changed` so typed characters sync without 150ms loss
+                {
+                    let emitter = self.emitter.clone();
+                    let last = Rc::clone(&last_emitted);
+                    let nid = node.id;
+                    se.connect_changed(move |e| {
+                        let txt = e.text().to_string();
+                        if *last.borrow() != txt {
+                            *last.borrow_mut() = txt.clone();
+                            emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
                                 node_id: nid,
-                                state: FyreControlState::text(e.text().to_string()),
-                            },
-                        ));
-                    }
-                });
+                                state: FyreControlState::text(txt),
+                            }));
+                        }
+                    });
+                }
+                // Also wire `connect_search_changed` for callers/tests firing that signal directly
+                {
+                    let emitter = self.emitter.clone();
+                    let last = Rc::clone(&last_emitted);
+                    let nid = node.id;
+                    se.connect_search_changed(move |e| {
+                        let txt = e.text().to_string();
+                        if *last.borrow() != txt {
+                            *last.borrow_mut() = txt.clone();
+                            emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                                node_id: nid,
+                                state: FyreControlState::text(txt),
+                            }));
+                        }
+                    });
+                }
+                dynamic = NodeDynamicState::SearchBar { last_emitted };
                 se.upcast()
             }
             "ColorPicker" => {
@@ -1274,58 +2119,35 @@ impl FyreGtkReconciler {
                 if let Ok(rgba) = gdk::RGBA::parse(color_str) {
                     btn.set_rgba(&rgba);
                 }
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 btn.connect_rgba_notify(move |b| {
-                    if !sup.get() {
-                        let c = b.rgba().to_string();
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::Color(c),
-                            },
-                        ));
-                    }
+                    let c = b.rgba().to_string();
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::Color(c),
+                    }));
                 });
                 btn.upcast()
             }
             "DatePicker" => {
                 let cal = gtk4::Calendar::new();
-                let q = Rc::clone(&self.event_queue);
-                let sup = Rc::clone(&self.suppress_signals);
+                sync_calendar_date(&cal, node);
+                let emitter = self.emitter.clone();
                 let nid = node.id;
                 cal.connect_day_selected(move |c| {
-                    if !sup.get() {
-                        let dt = c.date();
-                        let iso = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day_of_month());
-                        q.borrow_mut().push(GtkReconcilerEvent::Input(
-                            FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::Date(iso),
-                            },
-                        ));
-                    }
+                    let dt = c.date();
+                    let iso = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day_of_month());
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                        node_id: nid,
+                        state: FyreControlState::Date(iso),
+                    }));
                 });
                 cal.upcast()
             }
             "ProgressView" => {
                 let pb = gtk4::ProgressBar::new();
-                if safe.presence_bool("indeterminate") {
-                    pb.pulse();
-                } else {
-                    let total = safe.non_negative_f64("total", 1.0, &mut attr_diags).max(0.0001);
-                    let raw = node
-                        .control_state
-                        .as_ref()
-                        .and_then(FyreControlState::as_numeric)
-                        .unwrap_or_else(|| safe.non_negative_f64("value", 0.0, &mut attr_diags));
-                    pb.set_fraction((raw / total).clamp(0.0, 1.0));
-                }
-                if let Some(txt) = node.attr("text") {
-                    pb.set_text(Some(txt));
-                    pb.set_show_text(true);
-                }
+                apply_progress_view(&pb, node, &safe, &mut attr_diags);
                 pb.upcast()
             }
             "Gauge" => {
@@ -1342,50 +2164,22 @@ impl FyreGtkReconciler {
             }
             "Spinner" => {
                 let sp = gtk4::Spinner::new();
-                sp.set_spinning(safe.explicit_bool("spinning", safe.explicit_bool("active", true)));
+                spinner_requested = safe.explicit_bool("spinning", safe.explicit_bool("active", true));
+                sp.set_spinning(spinner_requested && !reduced_motion);
                 sp.upcast()
             }
             "Canvas" | "Rectangle" | "RoundedRectangle" | "Circle" | "Capsule" => {
                 let area = gtk4::DrawingArea::new();
-                let w = safe.non_negative_i32("width", 120, &mut attr_diags).max(16);
-                let h = safe.non_negative_i32("height", 80, &mut attr_diags).max(16);
+                let (w, h, spec) = compute_shape_spec(node, style, &safe, &mut attr_diags);
                 area.set_content_width(w);
                 area.set_content_height(h);
-                let shape_kind = node.tag.clone();
-                let fill_hex = style
-                    .shape_fill
-                    .clone()
-                    .or_else(|| node.attr("fill").map(str::to_owned))
-                    .unwrap_or_else(|| "#3584e4".to_owned());
-                let corner_r = safe.non_negative_f64("cornerRadius", 12.0, &mut attr_diags);
-                let fill_rgba = gdk::RGBA::parse(&fill_hex)
-                    .unwrap_or_else(|_| gdk::RGBA::new(0.21, 0.52, 0.89, 1.0));
+                let spec_rc = Rc::new(RefCell::new(spec));
+                let spec_c = Rc::clone(&spec_rc);
                 area.set_draw_func(move |_, cr, width, height| {
-                    let (wf, hf) = (f64::from(width), f64::from(height));
-                    cr.set_source_rgba(
-                        f64::from(fill_rgba.red()),
-                        f64::from(fill_rgba.green()),
-                        f64::from(fill_rgba.blue()),
-                        f64::from(fill_rgba.alpha()),
-                    );
-                    match shape_kind.as_str() {
-                        "Circle" => {
-                            let r = wf.min(hf) / 2.0;
-                            cr.arc(wf / 2.0, hf / 2.0, r, 0.0, std::f64::consts::TAU);
-                        }
-                        "Capsule" => {
-                            let r = hf / 2.0;
-                            draw_rounded_rect(cr, 0.0, 0.0, wf, hf, r);
-                        }
-                        "RoundedRectangle" => {
-                            draw_rounded_rect(cr, 0.0, 0.0, wf, hf, corner_r.min(wf.min(hf) / 2.0));
-                        }
-                        _ => {
-                            cr.rectangle(0.0, 0.0, wf, hf);
-                        }
-                    }
-                    let _ = cr.fill();
+                    let s = spec_c.borrow();
+                    draw_shape_cairo(cr, &s, f64::from(width), f64::from(height));
                 });
+                dynamic = NodeDynamicState::Shape { spec: spec_rc };
                 area.upcast()
             }
             "Image" => {
@@ -1398,6 +2192,7 @@ impl FyreGtkReconciler {
                     img.upcast()
                 } else {
                     let pic = gtk4::Picture::new();
+                    apply_picture_style(&pic, style);
                     if let Some(src) = safe.safe_url("src", true, &mut attr_diags)
                         && !src.is_empty()
                     {
@@ -1407,89 +2202,1210 @@ impl FyreGtkReconciler {
                 }
             }
             "AsyncImage" => {
-                let src = node.attr("src").unwrap_or("");
-                let phase = self
-                    .image_loader
-                    .load_phase(src, Some(node.id), &mut attr_diags);
-                match phase {
-                    AsyncImagePhase::Empty => {
-                        if let Some(slot_id) = find_slot_child(store, node, "phase.empty")
-                            && let Some(sw) = self.build_subtree(store, slot_id, lifecycle_ctx)
-                        {
-                            sw
-                        } else {
-                            let sp = gtk4::Spinner::new();
-                            sp.set_spinning(true);
-                            sp.upcast()
-                        }
-                    }
-                    AsyncImagePhase::Success(cached) => {
-                        if let Some(slot_id) = find_slot_child(store, node, "phase.success")
-                            && let Some(sw) = self.build_subtree(store, slot_id, lifecycle_ctx)
-                        {
-                            sw
-                        } else {
-                            let pic = gtk4::Picture::new();
-                            if let Some(tex) = FyreImageLoader::decode_gdk_texture(&cached.bytes) {
-                                pic.set_paintable(Some(&tex));
-                            }
-                            pic.upcast()
-                        }
-                    }
-                    AsyncImagePhase::Failure(_) => {
-                        if let Some(slot_id) = find_slot_child(store, node, "phase.failure")
-                            && let Some(sw) = self.build_subtree(store, slot_id, lifecycle_ctx)
-                        {
-                            sw
-                        } else {
-                            let alt = node.attr("alt").unwrap_or("Image unavailable");
-                            gtk4::Label::new(Some(alt)).upcast()
-                        }
-                    }
-                }
+                let container = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                let phase = async_phase.unwrap_or(AsyncImagePhase::Empty);
+                let phase_sig = async_phase_signature(&phase);
+                self.populate_async_image_box(
+                    &container,
+                    node,
+                    style,
+                    &phase,
+                    child_widgets.first(),
+                    reduced_motion,
+                );
+                dynamic = NodeDynamicState::AsyncImage { phase_sig };
+                container.upcast()
             }
             _ => {
                 let fallback = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                for &cid in &node.child_ids {
-                    if let Some(cw) = self.build_subtree(store, cid, lifecycle_ctx) {
-                        fallback.append(&cw);
-                    }
-                }
+                reconcile_box_children(&fallback, &[], child_widgets);
                 fallback.upcast()
             }
         };
 
         self.diagnostics.extend(attr_diags);
-        widget
+        let mut mounted = MountedNode::new(widget, node, child_ids.to_vec(), dynamic);
+        mounted.header_labels = header_labels;
+        mounted.inner_box = inner_box;
+        mounted.spinner_requested = spinner_requested;
+        mounted
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn update_builtin_in_place(
+        &mut self,
+        store: &FyreNodeStore,
+        node: &FyreNode,
+        mounted: &mut MountedNode,
+        child_ids: &[FyreNodeId],
+        child_widgets: &[gtk4::Widget],
+        style: &ResolvedGtkStyle,
+        async_phase: Option<AsyncImagePhase>,
+        reduced_motion: bool,
+        lifecycle_ctx: Option<&OfflineLifecycleContext>,
+    ) {
+        let safe = SafeAttributes::new(&node.attributes, Some(node.id));
+        let mut attr_diags = Vec::new();
+        let children_changed = mounted.mounted_children != child_ids;
+
+        match node.tag.as_str() {
+            "VStack" | "Form" | "Section" => {
+                if let Some(vbox) = mounted.widget.downcast_ref::<gtk4::Box>() {
+                    let spacing = style
+                        .spacing
+                        .unwrap_or_else(|| safe.non_negative_i32("spacing", 8, &mut attr_diags));
+                    vbox.set_spacing(spacing);
+                    vbox.set_homogeneous(safe.presence_bool("homogeneous"));
+                    if node.tag == "Section" {
+                        let desired_hdr = node.attr("header");
+                        match (desired_hdr, mounted.header_labels.first()) {
+                            (Some(hdr), Some(existing)) => {
+                                if let Some(lbl) = existing.downcast_ref::<gtk4::Label>()
+                                    && lbl.text().as_str() != hdr
+                                {
+                                    lbl.set_text(hdr);
+                                }
+                            }
+                            (Some(hdr), None) => {
+                                let lbl = gtk4::Label::new(Some(hdr));
+                                lbl.add_css_class("heading");
+                                lbl.set_xalign(0.0);
+                                mounted.header_labels.push(lbl.upcast());
+                            }
+                            (None, Some(_)) => {
+                                mounted.header_labels.clear();
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    reconcile_box_children(vbox, &mounted.header_labels, child_widgets);
+                }
+            }
+            "HStack" | "Tab" | "TableColumn" | "TableRow" | "TableCell" => {
+                if let Some(bx) = mounted.widget.downcast_ref::<gtk4::Box>() {
+                    if node.tag == "HStack" {
+                        let spacing = style
+                            .spacing
+                            .unwrap_or_else(|| safe.non_negative_i32("spacing", 8, &mut attr_diags));
+                        bx.set_spacing(spacing);
+                        bx.set_homogeneous(safe.presence_bool("homogeneous"));
+                    }
+                    if children_changed {
+                        reconcile_box_children(bx, &[], child_widgets);
+                    }
+                }
+            }
+            "ZStack" => {
+                if let Some(ov) = mounted.widget.downcast_ref::<gtk4::Overlay>()
+                    && children_changed
+                {
+                    reconcile_overlay_children(ov, child_widgets);
+                }
+            }
+            "Grid" => {
+                if let Some(grid) = mounted.widget.downcast_ref::<gtk4::Grid>() {
+                    let cols = safe.non_negative_i32("columns", 2, &mut attr_diags).max(1);
+                    let row_sp = safe.non_negative_i32("rowSpacing", 8, &mut attr_diags);
+                    let col_sp = safe.non_negative_i32("columnSpacing", 8, &mut attr_diags);
+                    grid.set_row_spacing(row_sp.unsigned_abs());
+                    grid.set_column_spacing(col_sp.unsigned_abs());
+                    grid.set_column_homogeneous(safe.presence_bool("homogeneous"));
+                    let cols_changed = matches!(
+                        mounted.dynamic,
+                        NodeDynamicState::Grid { columns } if columns != cols
+                    );
+                    if children_changed || cols_changed {
+                        while let Some(c) = grid.first_child() {
+                            grid.remove(&c);
+                        }
+                        for (cell_idx, cw) in child_widgets.iter().enumerate() {
+                            detach_from_parent(cw);
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                            let idx = cell_idx as i32;
+                            grid.attach(cw, idx % cols, idx / cols, 1, 1);
+                        }
+                        mounted.dynamic = NodeDynamicState::Grid { columns: cols };
+                    }
+                }
+            }
+            "FlowBox" => {
+                if let Some(flow) = mounted.widget.downcast_ref::<gtk4::FlowBox>() {
+                    flow.set_row_spacing(
+                        safe.non_negative_i32("rowSpacing", 8, &mut attr_diags).unsigned_abs(),
+                    );
+                    flow.set_column_spacing(
+                        safe.non_negative_i32("columnSpacing", 8, &mut attr_diags).unsigned_abs(),
+                    );
+                    if node.attr("maxChildrenPerLine").is_some() {
+                        let max_c =
+                            safe.non_negative_i32("maxChildrenPerLine", 4, &mut attr_diags).max(1);
+                        flow.set_max_children_per_line(max_c.unsigned_abs());
+                    }
+                    if children_changed
+                        && let NodeDynamicState::FlowBox { ref mut wrappers } = mounted.dynamic
+                    {
+                        for fbc in wrappers.drain(..) {
+                            fbc.set_child(None::<&gtk4::Widget>);
+                            flow.remove(&fbc);
+                        }
+                        for cw in child_widgets {
+                            detach_from_parent(cw);
+                            let fbc = gtk4::FlowBoxChild::new();
+                            fbc.set_child(Some(cw));
+                            flow.insert(&fbc, -1);
+                            wrappers.push(fbc);
+                        }
+                    }
+                }
+            }
+            "Clamp" => {
+                if let Some(clamp) = mounted.widget.downcast_ref::<adw::Clamp>() {
+                    let max_sz = style
+                        .max_width
+                        .unwrap_or_else(|| safe.non_negative_i32("maximumSize", 680, &mut attr_diags))
+                        .max(120);
+                    clamp.set_maximum_size(max_sz);
+                }
+                if children_changed
+                    && let Some(ref inner) = mounted.inner_box
+                {
+                    reconcile_box_children(inner, &[], child_widgets);
+                }
+            }
+            "Card" => {
+                if let Some(card) = mounted.widget.downcast_ref::<gtk4::Box>() {
+                    update_card_headers(node, &mut mounted.header_labels);
+                    reconcile_box_children(card, &mounted.header_labels, child_widgets);
+                }
+            }
+            "PreferencesGroup" => {
+                if let Some(group) = mounted.widget.downcast_ref::<adw::PreferencesGroup>() {
+                    group.set_title(node.attr("title").unwrap_or(""));
+                    group.set_description(node.attr("description"));
+                    if children_changed {
+                        let old_set: HashSet<FyreNodeId> =
+                            mounted.mounted_children.iter().copied().collect();
+                        let new_set: HashSet<FyreNodeId> = child_ids.iter().copied().collect();
+                        // Remove deleted rows
+                        for &old_id in &mounted.mounted_children {
+                            if !new_set.contains(&old_id)
+                                && let Some(om) = self.nodes.get(&old_id)
+                            {
+                                group.remove(&om.widget);
+                            }
+                        }
+                        // Check if surviving prefix order matches; if only appending, add new ones cleanly
+                        let surviving_old: Vec<FyreNodeId> = mounted
+                            .mounted_children
+                            .iter()
+                            .copied()
+                            .filter(|id| new_set.contains(id))
+                            .collect();
+                        let surviving_new: Vec<FyreNodeId> = child_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| old_set.contains(id))
+                            .collect();
+                        if surviving_old == surviving_new
+                            && child_ids.starts_with(&surviving_old)
+                        {
+                            for (&cid, cw) in child_ids.iter().zip(child_widgets.iter()) {
+                                if !old_set.contains(&cid) {
+                                    detach_from_parent(cw);
+                                    group.add(cw);
+                                }
+                            }
+                        } else {
+                            // Order changed mid-list: detach surviving widgets and re-add in exact order
+                            for &old_id in &surviving_old {
+                                if let Some(om) = self.nodes.get(&old_id) {
+                                    group.remove(&om.widget);
+                                }
+                            }
+                            for cw in child_widgets {
+                                detach_from_parent(cw);
+                                group.add(cw);
+                            }
+                        }
+                    }
+                }
+            }
+            "ActionRow" => {
+                if let Some(row) = mounted.widget.downcast_ref::<adw::ActionRow>() {
+                    let title = node.attr("title").unwrap_or("");
+                    if row.title().as_str() != title {
+                        row.set_title(title);
+                    }
+                    let sub = node.attr("subtitle").unwrap_or("");
+                    if row.subtitle().as_deref().unwrap_or("") != sub {
+                        row.set_subtitle(sub);
+                    }
+                    row.set_activatable(safe.presence_bool("activatable"));
+                    if let NodeDynamicState::ActionRow {
+                        ref mut prefix_icon,
+                        ref mut prefix_icon_name,
+                        ref mut child_slots,
+                    } = mounted.dynamic
+                    {
+                        let desired_icon = node.attr("icon").map(str::to_owned);
+                        if *prefix_icon_name != desired_icon {
+                            if let Some(old_img) = prefix_icon.take() {
+                                row.remove(&old_img);
+                            }
+                            if let Some(ref ic) = desired_icon {
+                                let img = gtk4::Image::from_icon_name(ic);
+                                row.add_prefix(&img);
+                                *prefix_icon = Some(img);
+                            }
+                            *prefix_icon_name = desired_icon;
+                        }
+                        let desired_slots: Vec<(FyreNodeId, bool)> = child_ids
+                            .iter()
+                            .map(|&cid| {
+                                let is_prefix = store
+                                    .node(cid)
+                                    .and_then(|c| c.attr("template"))
+                                    .is_some_and(|t| t == "prefix");
+                                (cid, is_prefix)
+                            })
+                            .collect();
+                        if *child_slots != desired_slots {
+                            for &(old_id, _) in child_slots.iter() {
+                                if !desired_slots.iter().any(|(id, _)| *id == old_id)
+                                    && let Some(om) = self.nodes.get(&old_id)
+                                {
+                                    row.remove(&om.widget);
+                                }
+                            }
+                            for (&(cid, is_prefix), cw) in
+                                desired_slots.iter().zip(child_widgets.iter())
+                            {
+                                if !child_slots.contains(&(cid, is_prefix)) {
+                                    detach_from_parent(cw);
+                                    if is_prefix {
+                                        row.add_prefix(cw);
+                                    } else {
+                                        row.add_suffix(cw);
+                                    }
+                                }
+                            }
+                            *child_slots = desired_slots;
+                        }
+                    }
+                }
+            }
+            "SwitchRow" => {
+                if let Some(row) = mounted.widget.downcast_ref::<adw::SwitchRow>() {
+                    row.set_title(node.attr("title").unwrap_or(""));
+                    row.set_subtitle(node.attr("subtitle").unwrap_or(""));
+                    let active = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_checked)
+                        .unwrap_or_else(|| {
+                            safe.explicit_bool(
+                                "isOn",
+                                safe.explicit_bool("checked", safe.presence_bool("active")),
+                            )
+                        });
+                    if row.is_active() != active {
+                        row.set_active(active);
+                    }
+                }
+            }
+            "ExpanderRow" => {
+                if let Some(row) = mounted.widget.downcast_ref::<adw::ExpanderRow>() {
+                    row.set_title(node.attr("title").unwrap_or(""));
+                    row.set_subtitle(node.attr("subtitle").unwrap_or(""));
+                    if children_changed {
+                        for &old_id in &mounted.mounted_children {
+                            if !child_ids.contains(&old_id)
+                                && let Some(om) = self.nodes.get(&old_id)
+                            {
+                                row.remove(&om.widget);
+                            }
+                        }
+                        for (&cid, cw) in child_ids.iter().zip(child_widgets.iter()) {
+                            if !mounted.mounted_children.contains(&cid) {
+                                detach_from_parent(cw);
+                                row.add_row(cw);
+                            }
+                        }
+                    }
+                    let expanded = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_checked)
+                        .unwrap_or_else(|| {
+                            safe.explicit_bool("isExpanded", safe.presence_bool("expanded"))
+                        });
+                    if row.is_expanded() != expanded {
+                        row.set_expanded(expanded);
+                    }
+                }
+            }
+            "StatusPage" | "ContentUnavailableView" => {
+                if let Some(page) = mounted.widget.downcast_ref::<adw::StatusPage>() {
+                    page.set_title(node.attr("title").unwrap_or(""));
+                    page.set_description(node.attr("description"));
+                    page.set_icon_name(node.attr("icon").or_else(|| node.attr("iconName")));
+                    if children_changed {
+                        if child_widgets.is_empty() {
+                            page.set_child(None::<&gtk4::Widget>);
+                            mounted.inner_box = None;
+                        } else {
+                            let bx = mounted.inner_box.get_or_insert_with(|| {
+                                let b = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+                                b.set_halign(gtk4::Align::Center);
+                                page.set_child(Some(&b));
+                                b
+                            });
+                            reconcile_box_children(bx, &[], child_widgets);
+                        }
+                    }
+                }
+            }
+            "Banner" => {
+                if let Some(banner) = mounted.widget.downcast_ref::<adw::Banner>() {
+                    let title = node
+                        .attr("title")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| store.text_content(node.id));
+                    banner.set_title(&title);
+                    banner.set_button_label(node.attr("buttonLabel"));
+                    banner.set_revealed(safe.explicit_bool("revealed", true));
+                }
+            }
+            "Toast" => {
+                let title = node
+                    .attr("title")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| store.text_content(node.id));
+                let revealed = safe.explicit_bool("revealed", true);
+                if let NodeDynamicState::Toast { revealed: ref mut prev_rev, ref mut last_title } =
+                    mounted.dynamic
+                {
+                    if revealed && (!*prev_rev || *last_title != title) && !title.is_empty() {
+                        let toast = adw::Toast::new(&title);
+                        if let Some(btn_lbl) = node.attr("buttonLabel") {
+                            toast.set_button_label(Some(btn_lbl));
+                        }
+                        let timeout =
+                            safe.non_negative_i32("timeout", 4, &mut attr_diags).unsigned_abs();
+                        toast.set_timeout(timeout);
+                        let emitter = self.emitter.clone();
+                        let nid = node.id;
+                        toast.connect_button_clicked(move |_| {
+                            emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Activate {
+                                node_id: nid,
+                            }));
+                        });
+                        self.toast_overlay.add_toast(toast);
+                    }
+                    *prev_rev = revealed;
+                    *last_title = title;
+                }
+            }
+            "HeaderBar" => {
+                if let Some(bar) = mounted.widget.downcast_ref::<adw::HeaderBar>()
+                    && let NodeDynamicState::HeaderBar { ref mut title_widget, ref mut child_slots } =
+                        mounted.dynamic
+                {
+                    if let Some(title) = node.attr("title") {
+                        let sub = node.attr("subtitle").unwrap_or("");
+                        if let Some(tw) = title_widget
+                            .as_ref()
+                            .and_then(|w| w.downcast_ref::<adw::WindowTitle>())
+                        {
+                            tw.set_title(title);
+                            tw.set_subtitle(sub);
+                        } else {
+                            let tw = adw::WindowTitle::new(title, sub);
+                            bar.set_title_widget(Some(&tw));
+                            *title_widget = Some(tw.upcast());
+                        }
+                    }
+                    let desired: Vec<(FyreNodeId, String)> = child_ids
+                        .iter()
+                        .map(|&cid| {
+                            let slot = store
+                                .node(cid)
+                                .and_then(|c| c.attr("template"))
+                                .unwrap_or("end")
+                                .to_owned();
+                            (cid, slot)
+                        })
+                        .collect();
+                    if *child_slots != desired {
+                        for (old_id, _) in child_slots.iter() {
+                            if !desired.iter().any(|(id, _)| id == old_id)
+                                && let Some(om) = self.nodes.get(old_id)
+                            {
+                                bar.remove(&om.widget);
+                            }
+                        }
+                        for ((cid, slot), cw) in desired.iter().zip(child_widgets.iter()) {
+                            if !child_slots.iter().any(|(id, s)| id == cid && s == slot) {
+                                detach_from_parent(cw);
+                                match slot.as_str() {
+                                    "start" => bar.pack_start(cw),
+                                    "title" => {
+                                        bar.set_title_widget(Some(cw));
+                                        *title_widget = Some(cw.clone());
+                                    }
+                                    _ => bar.pack_end(cw),
+                                }
+                            }
+                        }
+                        *child_slots = desired;
+                    }
+                }
+            }
+            "NavigationStack" | "ScrollView" | "GroupBox" | "Popover" | "Menu" => {
+                if node.tag == "GroupBox"
+                    && let Some(frame) = mounted.widget.downcast_ref::<gtk4::Frame>()
+                {
+                    frame.set_label(node.attr("label").or_else(|| node.attr("title")));
+                }
+                if matches!(node.tag.as_str(), "Popover" | "Menu")
+                    && let Some(mb) = mounted.widget.downcast_ref::<gtk4::MenuButton>()
+                {
+                    apply_menu_button_chrome(mb, node);
+                }
+                if children_changed
+                    && let Some(ref inner) = mounted.inner_box
+                {
+                    reconcile_box_children(inner, &[], child_widgets);
+                }
+            }
+            "NavigationSplitView" => {
+                if let Some(split) = mounted.widget.downcast_ref::<adw::NavigationSplitView>()
+                    && let NodeDynamicState::NavigationSplitView {
+                        ref mut sidebar_id,
+                        ref mut content_id,
+                    } = mounted.dynamic
+                {
+                    let mut next_sidebar = None;
+                    let mut next_content = None;
+                    let mut next_sw = None;
+                    let mut next_cw = None;
+                    for (idx, (&cid, cw)) in child_ids.iter().zip(child_widgets.iter()).enumerate() {
+                        let slot = store.node(cid).and_then(|c| c.attr("template"));
+                        if slot == Some("sidebar") || (slot.is_none() && idx == 0) {
+                            next_sidebar = Some(cid);
+                            next_sw = Some(cw.clone());
+                        } else {
+                            next_content = Some(cid);
+                            next_cw = Some(cw.clone());
+                        }
+                    }
+                    if *sidebar_id != next_sidebar {
+                        if let Some(sw) = next_sw {
+                            detach_from_parent(&sw);
+                            split.set_sidebar(Some(&adw::NavigationPage::new(&sw, "Sidebar")));
+                        } else {
+                            split.set_sidebar(None::<&adw::NavigationPage>);
+                        }
+                        *sidebar_id = next_sidebar;
+                    }
+                    if *content_id != next_content {
+                        if let Some(cw) = next_cw {
+                            detach_from_parent(&cw);
+                            split.set_content(Some(&adw::NavigationPage::new(&cw, "Content")));
+                        } else {
+                            split.set_content(None::<&adw::NavigationPage>);
+                        }
+                        *content_id = next_content;
+                    }
+                }
+            }
+            "NavigationLink" => {
+                if let Some(btn) = mounted.widget.downcast_ref::<gtk4::Button>() {
+                    let label_text = node
+                        .attr("title")
+                        .or_else(|| node.attr("label"))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| store.text_content(node.id));
+                    if btn.label().as_deref() != Some(label_text.as_str()) {
+                        btn.set_label(&label_text);
+                    }
+                }
+                if let NodeDynamicState::NavigationLink { ref dest, ref presentation } =
+                    mounted.dynamic
+                {
+                    *dest.borrow_mut() = safe
+                        .safe_url("destination", false, &mut attr_diags)
+                        .or_else(|| safe.safe_url("href", false, &mut attr_diags));
+                    *presentation.borrow_mut() = node.attr("presentation").map(str::to_owned);
+                }
+            }
+            "TabView" => {
+                if let Some(notebook) = mounted.widget.downcast_ref::<gtk4::Notebook>()
+                    && let NodeDynamicState::TabView { ref tab_keys, ref mut tab_titles } =
+                        mounted.dynamic
+                {
+                    let new_titles: Vec<String> = child_ids
+                        .iter()
+                        .map(|&cid| {
+                            store
+                                .node(cid)
+                                .and_then(|c| c.attr("title").or_else(|| c.attr("id")))
+                                .unwrap_or("Tab")
+                                .to_owned()
+                        })
+                        .collect();
+                    let new_keys: Vec<String> = child_ids
+                        .iter()
+                        .zip(new_titles.iter())
+                        .map(|(&cid, title)| {
+                            store
+                                .node(cid)
+                                .and_then(|c| c.attr("id"))
+                                .unwrap_or(title)
+                                .to_owned()
+                        })
+                        .collect();
+                    if children_changed {
+                        while notebook.n_pages() > 0 {
+                            notebook.remove_page(Some(0));
+                        }
+                        for (cw, title) in child_widgets.iter().zip(new_titles.iter()) {
+                            detach_from_parent(cw);
+                            notebook.append_page(cw, Some(&gtk4::Label::new(Some(title))));
+                        }
+                    } else if *tab_titles != new_titles {
+                        for (idx, (cw, title)) in
+                            child_widgets.iter().zip(new_titles.iter()).enumerate()
+                        {
+                            if tab_titles.get(idx) != Some(title) {
+                                notebook.set_tab_label_text(cw, title);
+                            }
+                        }
+                    }
+                    *tab_keys.borrow_mut() = new_keys.clone();
+                    *tab_titles = new_titles;
+                    if let Some(sel) = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_first_selection)
+                        .or_else(|| node.attr("selection"))
+                        && let Some(pos) = new_keys.iter().position(|id| id == sel)
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let target = pos as u32;
+                        if notebook.current_page() != Some(target) {
+                            notebook.set_current_page(Some(target));
+                        }
+                    }
+                }
+            }
+            "List" => {
+                if let Some(list) = mounted.widget.downcast_ref::<gtk4::ListBox>() {
+                    let mode = match node.attr("selectionMode").unwrap_or("single") {
+                        "none" => gtk4::SelectionMode::None,
+                        "multiple" => gtk4::SelectionMode::Multiple,
+                        _ => gtk4::SelectionMode::Single,
+                    };
+                    list.set_selection_mode(mode);
+                    if let NodeDynamicState::List { ref row_keys, ref mut row_wrappers } =
+                        mounted.dynamic
+                    {
+                        let new_keys: Vec<String> = child_ids
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &cid)| list_row_key(store, cid, idx))
+                            .collect();
+                        if children_changed {
+                            for old_row in row_wrappers.drain(..) {
+                                // Detach wrapped child before removing synthetic wrapper
+                                if !child_widgets
+                                    .iter()
+                                    .any(|cw| cw == old_row.upcast_ref::<gtk4::Widget>())
+                                {
+                                    old_row.set_child(None::<&gtk4::Widget>);
+                                }
+                                list.remove(&old_row);
+                            }
+                            for cw in child_widgets {
+                                let row = wrap_list_box_row(cw);
+                                list.append(&row);
+                                row_wrappers.push(row);
+                            }
+                        }
+                        *row_keys.borrow_mut() = new_keys.clone();
+                        if let Some(sel) = node
+                            .control_state
+                            .as_ref()
+                            .and_then(FyreControlState::as_first_selection)
+                            .or_else(|| node.attr("selection"))
+                            && let Some(pos) = new_keys.iter().position(|k| k == sel)
+                            && let Some(row) = row_wrappers.get(pos)
+                            && list.selected_row().as_ref() != Some(row)
+                        {
+                            list.select_row(Some(row));
+                        }
+                    }
+                }
+            }
+            "Table" => {
+                if let Some(grid) = mounted.widget.downcast_ref::<gtk4::Grid>()
+                    && let NodeDynamicState::Table {
+                        ref mut header_widgets,
+                        ref mut col_titles,
+                        ref mut row_cells,
+                    } = mounted.dynamic
+                {
+                    let desired_cols = collect_table_column_titles(store, node);
+                    let desired_rows = collect_table_row_cells(store, node);
+                    if *col_titles != desired_cols || *row_cells != desired_rows {
+                        for hw in header_widgets.drain(..) {
+                            grid.remove(&hw);
+                        }
+                        while let Some(c) = grid.first_child() {
+                            grid.remove(&c);
+                        }
+                        let (new_headers, new_cols, new_rows) =
+                            self.populate_table_grid(grid, store, node);
+                        *header_widgets = new_headers;
+                        *col_titles = new_cols;
+                        *row_cells = new_rows;
+                    }
+                }
+            }
+            "DisclosureGroup" => {
+                if let Some(exp) = mounted.widget.downcast_ref::<gtk4::Expander>() {
+                    exp.set_label(node.attr("label"));
+                    let expanded = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_checked)
+                        .unwrap_or_else(|| {
+                            safe.explicit_bool("isExpanded", safe.presence_bool("expanded"))
+                        });
+                    if exp.is_expanded() != expanded {
+                        exp.set_expanded(expanded);
+                    }
+                }
+                if children_changed
+                    && let Some(ref inner) = mounted.inner_box
+                {
+                    reconcile_box_children(inner, &[], child_widgets);
+                }
+            }
+            "Dialog" => {
+                let heading = node.attr("heading").or_else(|| node.attr("title"));
+                let body = node.attr("body");
+                if let Some(alert) = self.alert_dialogs.get(&node.id) {
+                    alert.set_heading(heading);
+                    alert.set_body(body.unwrap_or(""));
+                }
+                mounted.widget.set_visible(safe.explicit_bool("open", false));
+            }
+            "Modal" => {
+                if let Some(modal_box) = mounted.widget.downcast_ref::<gtk4::Box>() {
+                    modal_box.set_visible(safe.explicit_bool("open", true));
+                    update_modal_header(node, &mut mounted.header_labels);
+                    reconcile_box_children(modal_box, &mounted.header_labels, child_widgets);
+                }
+            }
+            "Spacer" => {
+                if node.attr("minLength").is_some() {
+                    let min_l = safe.non_negative_i32("minLength", 0, &mut attr_diags);
+                    mounted.widget.set_size_request(min_l, min_l);
+                }
+            }
+            "Text" | "Label" | "Heading" | "Title" | "Badge" => {
+                if let Some(lbl) = mounted.widget.downcast_ref::<gtk4::Label>() {
+                    let raw_text = node
+                        .attr("text")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| store.text_content(node.id));
+                    let display_text = substitute_lifecycle_context(node, &raw_text, lifecycle_ctx);
+                    if lbl.text().as_str() != display_text {
+                        lbl.set_text(&display_text);
+                    }
+                    lbl.set_wrap(safe.explicit_bool("wrap", true));
+                    lbl.set_selectable(safe.presence_bool("selectable"));
+                }
+            }
+            "Button" => {
+                if let Some(btn) = mounted.widget.downcast_ref::<gtk4::Button>() {
+                    apply_button_chrome(btn, store, node);
+                }
+                if let NodeDynamicState::Button { ref offline_action } = mounted.dynamic {
+                    *offline_action.borrow_mut() = node.attr("action").map(str::to_owned);
+                }
+            }
+            "Link" => {
+                let valid_uri_opt = resolve_link_url(&safe, &mut attr_diags);
+                let display_uri = valid_uri_opt.as_deref().unwrap_or("");
+                if let Some(link) = mounted.widget.downcast_ref::<gtk4::LinkButton>() {
+                    if link.uri().as_str() != display_uri {
+                        link.set_uri(display_uri);
+                    }
+                    let label_text = node
+                        .attr("label")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            let txt = store.text_content(node.id);
+                            if txt.is_empty() {
+                                display_uri.to_owned()
+                            } else {
+                                txt
+                            }
+                        });
+                    if link.label().as_deref() != Some(label_text.as_str()) {
+                        link.set_label(&label_text);
+                    }
+                }
+                if let NodeDynamicState::Link { ref valid_uri, ref presentation } = mounted.dynamic
+                {
+                    *valid_uri.borrow_mut() = valid_uri_opt;
+                    *presentation.borrow_mut() = node.attr("presentation").map(str::to_owned);
+                }
+            }
+            "Toggle" => {
+                let is_on = read_toggle_checked(node, &safe);
+                if let NodeDynamicState::Toggle { ref switch, ref label } = mounted.dynamic {
+                    if switch.is_active() != is_on {
+                        switch.set_active(is_on);
+                    }
+                    if let Some(lbl) = label {
+                        let txt = node
+                            .attr("label")
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| store.text_content(node.id));
+                        if lbl.text().as_str() != txt {
+                            lbl.set_text(&txt);
+                        }
+                    }
+                }
+            }
+            "Checkbox" => {
+                if let Some(cb) = mounted.widget.downcast_ref::<gtk4::CheckButton>() {
+                    let lbl = node
+                        .attr("label")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| store.text_content(node.id));
+                    if cb.label().as_deref() != Some(lbl.as_str()) {
+                        cb.set_label(Some(&lbl));
+                    }
+                    let checked = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_checked)
+                        .unwrap_or_else(|| safe.presence_bool("checked"));
+                    if cb.is_active() != checked {
+                        cb.set_active(checked);
+                    }
+                    cb.set_inconsistent(safe.presence_bool("inconsistent"));
+                }
+            }
+            "Slider" => {
+                if let Some(scale) = mounted.widget.downcast_ref::<gtk4::Scale>() {
+                    let (min_v, max_v) = safe.closed_range(0.0, 100.0, &mut attr_diags);
+                    let step = safe.finite_f64("step", 1.0, &mut attr_diags).max(0.01);
+                    if let NodeDynamicState::Slider { ref bounds } = mounted.dynamic {
+                        let prev = bounds.get();
+                        if (prev.0 - min_v).abs() > 1e-6
+                            || (prev.1 - max_v).abs() > 1e-6
+                            || (prev.2 - step).abs() > 1e-6
+                        {
+                            let adj = scale.adjustment();
+                            adj.set_lower(min_v);
+                            adj.set_upper(max_v);
+                            adj.set_step_increment(step);
+                            bounds.set((min_v, max_v, step));
+                        }
+                    }
+                    let val = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_numeric)
+                        .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
+                        .clamp(min_v, max_v);
+                    if (scale.value() - val).abs() > 1e-6 {
+                        scale.set_value(val);
+                    }
+                }
+            }
+            "Stepper" => {
+                if let Some(spin) = mounted.widget.downcast_ref::<gtk4::SpinButton>() {
+                    let (min_v, max_v) = safe.closed_range(0.0, 100.0, &mut attr_diags);
+                    let step = safe.finite_f64("step", 1.0, &mut attr_diags).max(0.01);
+                    if let NodeDynamicState::Stepper { ref bounds } = mounted.dynamic {
+                        let prev = bounds.get();
+                        if (prev.0 - min_v).abs() > 1e-6
+                            || (prev.1 - max_v).abs() > 1e-6
+                            || (prev.2 - step).abs() > 1e-6
+                        {
+                            spin.set_range(min_v, max_v);
+                            spin.set_increments(step, step * 5.0);
+                            bounds.set((min_v, max_v, step));
+                        }
+                    }
+                    let val = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_numeric)
+                        .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
+                        .clamp(min_v, max_v);
+                    if (spin.value() - val).abs() > 1e-6 {
+                        spin.set_value(val);
+                    }
+                }
+            }
+            "Picker" => {
+                if let Some(dd) = mounted.widget.downcast_ref::<gtk4::DropDown>()
+                    && let NodeDynamicState::Picker { ref options } = mounted.dynamic
+                {
+                    let new_opts = parse_picker_options(node);
+                    if *options.borrow() != new_opts {
+                        let refs: Vec<&str> = new_opts.iter().map(String::as_str).collect();
+                        dd.set_model(Some(&gtk4::StringList::new(&refs)));
+                        *options.borrow_mut() = new_opts.clone();
+                    }
+                    if let Some(sel) = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_first_selection)
+                        .or_else(|| node.attr("selection"))
+                        && let Some(idx) = new_opts.iter().position(|o| o == sel)
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let target = idx as u32;
+                        if dd.selected() != target {
+                            dd.set_selected(target);
+                        }
+                    }
+                }
+            }
+            "TextField" => {
+                if let Some(entry) = mounted.widget.downcast_ref::<gtk4::Entry>() {
+                    entry.set_placeholder_text(node.attr("placeholder"));
+                    let val = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_text)
+                        .or_else(|| node.attr("value"))
+                        .unwrap_or("");
+                    if entry.text().as_str() != val {
+                        let pos = entry.position();
+                        entry.set_text(val);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        let max_pos = val.chars().count() as i32;
+                        entry.set_position(pos.clamp(0, max_pos));
+                    }
+                }
+            }
+            "SecureField" => {
+                if let Some(pw) = mounted.widget.downcast_ref::<gtk4::PasswordEntry>() {
+                    pw.set_show_peek_icon(safe.explicit_bool("showPeekIcon", true));
+                    pw.set_placeholder_text(node.attr("placeholder"));
+                    let val = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_text)
+                        .or_else(|| node.attr("value"))
+                        .unwrap_or("");
+                    if pw.text().as_str() != val {
+                        pw.set_text(val);
+                    }
+                }
+            }
+            "TextEditor" => {
+                if let Some(tv) = mounted.widget.downcast_ref::<gtk4::TextView>() {
+                    let val = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_text)
+                        .or_else(|| node.attr("value"))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| store.text_content(node.id));
+                    let buf = tv.buffer();
+                    let cur = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+                    if cur.as_str() != val {
+                        buf.set_text(&val);
+                    }
+                }
+            }
+            "SearchBar" => {
+                if let Some(se) = mounted.widget.downcast_ref::<gtk4::SearchEntry>() {
+                    se.set_placeholder_text(node.attr("placeholder"));
+                    let val = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_text)
+                        .or_else(|| node.attr("value"))
+                        .unwrap_or("");
+                    if se.text().as_str() != val {
+                        se.set_text(val);
+                        if let NodeDynamicState::SearchBar { ref last_emitted } = mounted.dynamic {
+                            *last_emitted.borrow_mut() = val.to_owned();
+                        }
+                    }
+                }
+            }
+            "ColorPicker" => {
+                if let Some(btn) = mounted.widget.downcast_ref::<gtk4::ColorDialogButton>() {
+                    let color_str = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_color)
+                        .or_else(|| node.attr("value"))
+                        .unwrap_or("#3584e4");
+                    if let Ok(rgba) = gdk::RGBA::parse(color_str)
+                        && btn.rgba() != rgba
+                    {
+                        btn.set_rgba(&rgba);
+                    }
+                }
+            }
+            "DatePicker" => {
+                if let Some(cal) = mounted.widget.downcast_ref::<gtk4::Calendar>() {
+                    sync_calendar_date(cal, node);
+                }
+            }
+            "ProgressView" => {
+                if let Some(pb) = mounted.widget.downcast_ref::<gtk4::ProgressBar>() {
+                    apply_progress_view(pb, node, &safe, &mut attr_diags);
+                }
+            }
+            "Gauge" => {
+                if let Some(lb) = mounted.widget.downcast_ref::<gtk4::LevelBar>() {
+                    let (min_v, max_v) = safe.closed_range(0.0, 1.0, &mut attr_diags);
+                    lb.set_min_value(min_v);
+                    lb.set_max_value(max_v.max(min_v + 0.001));
+                    let val = node
+                        .control_state
+                        .as_ref()
+                        .and_then(FyreControlState::as_numeric)
+                        .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
+                        .clamp(min_v, max_v);
+                    lb.set_value(val);
+                }
+            }
+            "Spinner" => {
+                if let Some(sp) = mounted.widget.downcast_ref::<gtk4::Spinner>() {
+                    mounted.spinner_requested =
+                        safe.explicit_bool("spinning", safe.explicit_bool("active", true));
+                    sp.set_spinning(mounted.spinner_requested && !reduced_motion);
+                }
+            }
+            "Canvas" | "Rectangle" | "RoundedRectangle" | "Circle" | "Capsule" => {
+                if let Some(area) = mounted.widget.downcast_ref::<gtk4::DrawingArea>() {
+                    let (w, h, next_spec) = compute_shape_spec(node, style, &safe, &mut attr_diags);
+                    area.set_content_width(w);
+                    area.set_content_height(h);
+                    if let NodeDynamicState::Shape { ref spec } = mounted.dynamic {
+                        *spec.borrow_mut() = next_spec;
+                    }
+                    area.queue_draw();
+                }
+            }
+            "Image" => {
+                if let Some(img) = mounted.widget.downcast_ref::<gtk4::Image>() {
+                    if let Some(icon) = node.attr("icon").or_else(|| node.attr("iconName")) {
+                        img.set_icon_name(Some(icon));
+                    }
+                    if node.attr("pixelSize").is_some() {
+                        let px = safe.non_negative_i32("pixelSize", 24, &mut attr_diags);
+                        img.set_pixel_size(px);
+                    }
+                } else if let Some(pic) = mounted.widget.downcast_ref::<gtk4::Picture>() {
+                    apply_picture_style(pic, style);
+                    if let Some(src) = safe.safe_url("src", true, &mut attr_diags)
+                        && !src.is_empty()
+                    {
+                        pic.set_filename(Some(src));
+                    }
+                }
+            }
+            "AsyncImage" => {
+                if let Some(container) = mounted.widget.downcast_ref::<gtk4::Box>() {
+                    let phase = async_phase.unwrap_or(AsyncImagePhase::Empty);
+                    let next_sig = async_phase_signature(&phase);
+                    let sig_changed = match mounted.dynamic {
+                        NodeDynamicState::AsyncImage { ref phase_sig } => *phase_sig != next_sig,
+                        _ => true,
+                    };
+                    if sig_changed || children_changed {
+                        self.populate_async_image_box(
+                            container,
+                            node,
+                            style,
+                            &phase,
+                            child_widgets.first(),
+                            reduced_motion,
+                        );
+                        mounted.dynamic = NodeDynamicState::AsyncImage { phase_sig: next_sig };
+                    }
+                }
+            }
+            _ => {
+                if let Some(fallback) = mounted.widget.downcast_ref::<gtk4::Box>()
+                    && children_changed
+                {
+                    reconcile_box_children(fallback, &[], child_widgets);
+                }
+            }
+        }
+
+        mounted.mounted_children = child_ids.to_vec();
+        self.diagnostics.extend(attr_diags);
+    }
+
+    fn populate_table_grid(
+        &mut self,
+        grid: &gtk4::Grid,
+        store: &FyreNodeStore,
+        node: &FyreNode,
+    ) -> (Vec<gtk4::Widget>, Vec<String>, Vec<Vec<FyreNodeId>>) {
+        let mut header_widgets = Vec::new();
+        let mut col_titles = Vec::new();
+        let mut row_cells = Vec::new();
+        let mut col_idx = 0i32;
+        let mut row_idx = 1i32;
+
+        for &cid in &node.child_ids {
+            let Some(child) = store.node(cid) else { continue };
+            if child.tag == "TableColumn" {
+                if col_idx >= 16 {
+                    self.diagnostics.push(
+                        FyreDiagnostic::warning(
+                            diag_codes::VIEW_CONSTRAINT,
+                            "Table exceeded 16 column display cap; truncating extra columns.",
+                        )
+                        .with_node(node.id),
+                    );
+                    continue;
+                }
+                let title = child.attr("title").unwrap_or("").to_owned();
+                let hdr = gtk4::Label::new(Some(&title));
+                hdr.add_css_class("heading");
+                hdr.set_xalign(0.0);
+                grid.attach(&hdr, col_idx, 0, 1, 1);
+                header_widgets.push(hdr.upcast());
+                col_titles.push(title);
+                col_idx += 1;
+            } else if child.tag == "TableRow" {
+                let mut cells = Vec::new();
+                for (c_i, &cell_id) in child.child_ids.iter().enumerate() {
+                    if let Some(cm) = self.nodes.get(&cell_id) {
+                        let cw = &cm.widget;
+                        detach_from_parent(cw);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        grid.attach(cw, c_i as i32, row_idx, 1, 1);
+                        cells.push(cell_id);
+                    }
+                }
+                row_cells.push(cells);
+                row_idx += 1;
+            }
+        }
+        (header_widgets, col_titles, row_cells)
+    }
+
+    fn populate_async_image_box(
+        &self,
+        container: &gtk4::Box,
+        node: &FyreNode,
+        style: &ResolvedGtkStyle,
+        phase: &AsyncImagePhase,
+        slot_widget: Option<&gtk4::Widget>,
+        reduced_motion: bool,
+    ) {
+        while let Some(c) = container.first_child() {
+            container.remove(&c);
+        }
+        match phase {
+            AsyncImagePhase::Empty => {
+                if let Some(sw) = slot_widget {
+                    detach_from_parent(sw);
+                    container.append(sw);
+                } else {
+                    let sp = gtk4::Spinner::new();
+                    sp.set_spinning(!reduced_motion);
+                    container.append(&sp);
+                }
+            }
+            AsyncImagePhase::Success(cached) => {
+                let pic = gtk4::Picture::new();
+                apply_picture_style(&pic, style);
+                if let Some(tex) = self.image_loader.cached_gdk_texture(&cached.url, &cached.bytes) {
+                    pic.set_paintable(Some(&tex));
+                }
+                #[allow(clippy::cast_possible_wrap)]
+                let req_w = style.width_request.unwrap_or_else(|| cached.width.min(520) as i32);
+                #[allow(clippy::cast_possible_wrap)]
+                let req_h = style.height_request.unwrap_or_else(|| cached.height.min(200) as i32);
+                pic.set_size_request(req_w.max(32), req_h.max(32));
+                pic.set_halign(gtk4::Align::Start);
+                container.append(&pic);
+                if let Some(sw) = slot_widget {
+                    detach_from_parent(sw);
+                    container.append(sw);
+                }
+            }
+            AsyncImagePhase::Failure(_) => {
+                if let Some(sw) = slot_widget {
+                    detach_from_parent(sw);
+                    container.append(sw);
+                } else {
+                    let alt = node.attr("alt").unwrap_or("Image unavailable");
+                    container.append(&gtk4::Label::new(Some(alt)));
+                }
+            }
+        }
     }
 
     fn apply_common_widget_props(
         &mut self,
+        store: &FyreNodeStore,
         node: &FyreNode,
-        widget: &gtk4::Widget,
+        mounted: &mut MountedNode,
         style: &ResolvedGtkStyle,
         default_aria_role: Option<&str>,
     ) {
-        // Unique scoped CSS class for this node's VSS + inline declarations
-        let scoped_class = format!("fyre-n-{}", node.id.0);
-        widget.add_css_class(&scoped_class);
-        let mut classes = vec![scoped_class];
+        let widget = &mounted.widget;
 
+        // Diff CSS classes cleanly without clobbering widget-intrinsic classes
+        let scoped_class = format!("fyre-n-{}", node.id.0);
+        let mut desired_classes = vec![scoped_class];
         if let Some(raw_cls) = node.attr("class") {
             for c in raw_cls.split_whitespace() {
-                widget.add_css_class(c);
-                classes.push(c.to_owned());
+                if !desired_classes.iter().any(|x| x == c) {
+                    desired_classes.push(c.to_owned());
+                }
             }
         }
         for c in &style.css_classes {
-            widget.add_css_class(c);
-            classes.push(c.clone());
+            if !desired_classes.iter().any(|x| x == c) {
+                desired_classes.push(c.clone());
+            }
         }
-        self.applied_classes.insert(node.id, classes);
+        for old_c in &mounted.applied_classes {
+            if !desired_classes.iter().any(|x| x == old_c) {
+                widget.remove_css_class(old_c);
+            }
+        }
+        for new_c in &desired_classes {
+            if !mounted.applied_classes.iter().any(|x| x == new_c) {
+                widget.add_css_class(new_c);
+            }
+        }
+        mounted.applied_classes = desired_classes;
 
+        // Scoped CSS update (dirty-tracked!)
         let css_rule = style.compile_scoped_css(node.id);
-        if !css_rule.is_empty() {
-            self.node_css.insert(node.id, css_rule);
+        let prev_css = self.node_css.get(&node.id).map(String::as_str).unwrap_or("");
+        if css_rule != prev_css {
+            if css_rule.is_empty() {
+                self.node_css.remove(&node.id);
+            } else {
+                self.node_css.insert(node.id, css_rule);
+            }
+            self.css_dirty = true;
         }
 
         // Direct layout properties
@@ -1506,10 +3422,19 @@ impl FyreGtkReconciler {
             widget.set_margin_end(m);
         }
         if style.width_request.is_some() || style.height_request.is_some() {
-            widget.set_size_request(
-                style.width_request.unwrap_or(-1),
-                style.height_request.unwrap_or(-1),
-            );
+            let mut w = style.width_request.unwrap_or(-1);
+            let mut h = style.height_request.unwrap_or(-1);
+            if let Some(mw) = style.max_width
+                && w > mw
+            {
+                w = mw;
+            }
+            if let Some(mh) = style.max_height
+                && h > mh
+            {
+                h = mh;
+            }
+            widget.set_size_request(w, h);
         }
         if let Some(h) = style.hexpand {
             widget.set_hexpand(h);
@@ -1523,140 +3448,222 @@ impl FyreGtkReconciler {
         if let Some(va) = style.valign {
             widget.set_valign(va.to_gtk());
         }
-        if let Some(op) = style.opacity {
-            widget.set_opacity(op);
+
+        // Native text alignment mapping (no invalid GTK 4 CSS `text-align`)
+        if let Some(ta) = style.text_align {
+            apply_text_align(widget, ta);
         }
-        if let Some(ref tip) = style.tooltip {
-            widget.set_tooltip_text(Some(tip));
+        // Native max_width mapping for Label & Clamp (no invalid GTK 4 CSS `max-width`)
+        if let Some(mw) = style.max_width {
+            if let Some(clamp) = widget.downcast_ref::<adw::Clamp>() {
+                clamp.set_maximum_size(mw.max(64));
+            } else if let Some(lbl) = widget.downcast_ref::<gtk4::Label>() {
+                lbl.set_wrap(true);
+                lbl.set_max_width_chars((mw / 8).max(1));
+            }
         }
+
+        // Single-application opacity (GTK 4 quantizes widget opacity to 8-bit alpha = 1/255)
+        let target_opacity = style.opacity.unwrap_or(1.0);
+        if (widget.opacity() - target_opacity).abs() > 0.005 {
+            widget.set_opacity(target_opacity);
+        }
+
+        widget.set_tooltip_text(style.tooltip.as_deref());
+
         if let Some(vis) = style.visible {
             widget.set_visible(vis);
         }
-        let disabled = node.interaction_states.contains(FyreInteractionStates::DISABLED)
-            || style.sensitive == Some(false);
-        if disabled {
-            widget.set_sensitive(false);
+
+        // Cursor modifier (`gdk::Cursor::from_name`)
+        if let Some(ref cur_name) = style.cursor {
+            let gtk_name = normalize_cursor_name(cur_name);
+            let cursor = gdk::Cursor::from_name(gtk_name, None);
+            widget.set_cursor(cursor.as_ref());
+        } else {
+            widget.set_cursor(None);
         }
 
-        // WAI-ARIA mapping (`SPEC.md` §10.4)
+        let disabled = node.interaction_states.contains(FyreInteractionStates::DISABLED)
+            || style.sensitive == Some(false);
+        widget.set_sensitive(!disabled);
+
+        // WAI-ARIA mapping (`SPEC.md` §10.4) — properties & states ONLY (never spams announce)
         let aria = AriaMetadata::from_attributes(&node.attributes, default_aria_role);
         apply_aria_to_widget(widget, &aria, None, None);
 
-        // Bidirectional focus controller (`EventControllerFocus`)
-        let focus_ctrl = gtk4::EventControllerFocus::new();
-        {
-            let q = Rc::clone(&self.event_queue);
-            let sup = Rc::clone(&self.suppress_signals);
+        // Live-region announcement strictly gated on actual text change!
+        if let Some(live) = aria.live {
+            let text_fallback = store.text_content(node.id);
+            let effective_msg = aria
+                .label
+                .as_deref()
+                .or(aria.description.as_deref())
+                .or((!text_fallback.trim().is_empty()).then_some(text_fallback.as_str()));
+            if let Some(msg) = effective_msg {
+                let changed = self
+                    .last_announced
+                    .get(&node.id)
+                    .is_none_or(|prev| prev != msg);
+                if changed {
+                    self.last_announced.insert(node.id, msg.to_owned());
+                    announce_aria_live(widget, live, msg);
+                    self.announce_count += 1;
+                }
+            }
+        }
+
+        // Update dynamic modifier event names
+        *mounted.on_click_event.borrow_mut() = style.on_click_event.clone();
+        *mounted.on_hover_event.borrow_mut() = style.on_hover_event.clone();
+
+        // Attach `GestureClick` ONLY when `on_click` modifier is present
+        if style.on_click_event.is_some() && !mounted.has_click_ctrl {
+            let click_ctrl = gtk4::GestureClick::new();
+            let emitter = self.emitter.clone();
+            let ev_name = Rc::clone(&mounted.on_click_event);
             let nid = node.id;
-            focus_ctrl.connect_enter(move |_| {
-                if !sup.get() {
-                    q.borrow_mut().push(GtkReconcilerEvent::Input(FyreInputEvent::Focus {
-                        node_id: Some(nid),
+            click_ctrl.connect_released(move |_, _, _, _| {
+                if let Some(ref name) = *ev_name.borrow() {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::CustomEvent {
+                        node_id: nid,
+                        name: name.clone(),
+                        detail_json: None,
                     }));
                 }
             });
+            widget.add_controller(click_ctrl);
+            mounted.has_click_ctrl = true;
         }
-        {
-            let q = Rc::clone(&self.event_queue);
-            let sup = Rc::clone(&self.suppress_signals);
-            focus_ctrl.connect_leave(move |_| {
-                if !sup.get() {
-                    q.borrow_mut()
-                        .push(GtkReconcilerEvent::Input(FyreInputEvent::Focus { node_id: None }));
-                }
-            });
-        }
-        widget.add_controller(focus_ctrl);
 
-        // Hover controller (`EventControllerMotion`)
-        let motion_ctrl = gtk4::EventControllerMotion::new();
-        {
-            let q = Rc::clone(&self.event_queue);
-            let sup = Rc::clone(&self.suppress_signals);
-            let nid = node.id;
-            motion_ctrl.connect_enter(move |_, _, _| {
-                if !sup.get() {
-                    q.borrow_mut().push(GtkReconcilerEvent::Input(FyreInputEvent::Hover {
+        // Attach `EventControllerMotion` ONLY when `on_hover` modifier or hover attribute is present!
+        let needs_hover = style.on_hover_event.is_some()
+            || node.attributes.contains_key("onHover")
+            || node.attributes.contains_key("onhover")
+            || node.resolved_styles.iter().any(|s| s.contains("on_hover"));
+        if needs_hover && !mounted.has_motion_ctrl {
+            let motion_ctrl = gtk4::EventControllerMotion::new();
+            {
+                let emitter = self.emitter.clone();
+                let ev_name = Rc::clone(&mounted.on_hover_event);
+                let nid = node.id;
+                motion_ctrl.connect_enter(move |_, _, _| {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Hover {
                         node_id: nid,
                         is_hovering: true,
                     }));
-                }
-            });
-        }
-        {
-            let q = Rc::clone(&self.event_queue);
-            let sup = Rc::clone(&self.suppress_signals);
-            let nid = node.id;
-            motion_ctrl.connect_leave(move |_| {
-                if !sup.get() {
-                    q.borrow_mut().push(GtkReconcilerEvent::Input(FyreInputEvent::Hover {
+                    if let Some(ref name) = *ev_name.borrow() {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::CustomEvent {
+                            node_id: nid,
+                            name: name.clone(),
+                            detail_json: Some("{\"hovering\":true}".to_owned()),
+                        }));
+                    }
+                });
+            }
+            {
+                let emitter = self.emitter.clone();
+                let ev_name = Rc::clone(&mounted.on_hover_event);
+                let nid = node.id;
+                motion_ctrl.connect_leave(move |_| {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Hover {
                         node_id: nid,
                         is_hovering: false,
                     }));
-                }
-            });
+                    if let Some(ref name) = *ev_name.borrow() {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::CustomEvent {
+                            node_id: nid,
+                            name: name.clone(),
+                            detail_json: Some("{\"hovering\":false}".to_owned()),
+                        }));
+                    }
+                });
+            }
+            widget.add_controller(motion_ctrl);
+            mounted.has_motion_ctrl = true;
         }
-        widget.add_controller(motion_ctrl);
 
-        // Keyboard controller (`EventControllerKey`)
-        let key_ctrl = gtk4::EventControllerKey::new();
-        {
-            let q = Rc::clone(&self.event_queue);
-            let sup = Rc::clone(&self.suppress_signals);
+        // Attach `EventControllerFocus` & `EventControllerKey` ONLY to focusable interactive widgets
+        let is_interactive = is_interactive_tag(&node.tag) || node.attr("tabindex").is_some();
+        if is_interactive && !mounted.has_focus_ctrl {
+            let focus_ctrl = gtk4::EventControllerFocus::new();
+            {
+                let emitter = self.emitter.clone();
+                let nid = node.id;
+                focus_ctrl.connect_enter(move |_| {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Focus {
+                        node_id: Some(nid),
+                    }));
+                });
+            }
+            {
+                let emitter = self.emitter.clone();
+                focus_ctrl.connect_leave(move |_| {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Focus {
+                        node_id: None,
+                    }));
+                });
+            }
+            widget.add_controller(focus_ctrl);
+            mounted.has_focus_ctrl = true;
+        }
+        if is_interactive && !mounted.has_key_ctrl {
+            let key_ctrl = gtk4::EventControllerKey::new();
+            let emitter = self.emitter.clone();
             let nid = node.id;
             key_ctrl.connect_key_pressed(move |_, keyval, keycode, state| {
-                if !sup.get() {
-                    let key_name = keyval
-                        .name()
-                        .map(|g| g.to_string())
-                        .unwrap_or_default();
-                    q.borrow_mut().push(GtkReconcilerEvent::Input(FyreInputEvent::Key {
-                        node_id: Some(nid),
-                        key: key_name,
-                        code: format!("Key{keycode}"),
-                        is_down: true,
-                        modifiers: state.bits(),
-                    }));
-                }
-                gtk4::glib::Propagation::Proceed
+                let key_name = keyval.name().map(|g| g.to_string()).unwrap_or_default();
+                emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::Key {
+                    node_id: Some(nid),
+                    key: key_name,
+                    code: format!("Key{keycode}"),
+                    is_down: true,
+                    modifiers: state.bits(),
+                }));
+                glib::Propagation::Proceed
             });
+            widget.add_controller(key_ctrl);
+            mounted.has_key_ctrl = true;
         }
-        widget.add_controller(key_ctrl);
     }
 
     fn apply_aria_relations(&self, store: &FyreNodeStore) {
-        for (&nid, widget) in &self.widgets {
+        for (&nid, mounted) in &self.nodes {
             let Some(node) = store.node(nid) else { continue };
             let aria = AriaMetadata::from_attributes(&node.attributes, None);
             let labelled_target = aria
                 .labelled_by
                 .as_deref()
                 .and_then(|xml_id| store.find_by_xml_id(xml_id))
-                .and_then(|target_id| self.widgets.get(&target_id));
+                .and_then(|target_id| self.nodes.get(&target_id))
+                .map(|m| &m.widget);
             let described_target = aria
                 .described_by
                 .as_deref()
                 .and_then(|xml_id| store.find_by_xml_id(xml_id))
-                .and_then(|target_id| self.widgets.get(&target_id));
+                .and_then(|target_id| self.nodes.get(&target_id))
+                .map(|m| &m.widget);
             if labelled_target.is_some() || described_target.is_some() {
-                apply_aria_to_widget(widget, &aria, labelled_target, described_target);
+                apply_aria_relations_only(&mounted.widget, labelled_target, described_target);
             }
         }
     }
 
-    fn apply_scroll_commands(&self, commands: &[PendingScrollCommand], _reduced_motion: bool) {
+    /// Applies `RenderOp::ScrollTo` and `RenderOp::ScrollIntoView` commands to mounted widgets.
+    pub fn apply_scroll_commands(&self, commands: &[PendingScrollCommand], _reduced_motion: bool) {
         for cmd in commands {
             match cmd {
                 PendingScrollCommand::ScrollTo { node_id, x, y, .. } => {
-                    if let Some(w) = self.widgets.get(node_id)
-                        && let Some(sw) = w.downcast_ref::<gtk4::ScrolledWindow>()
+                    if let Some(m) = self.nodes.get(node_id)
+                        && let Some(sw) = m.widget.downcast_ref::<gtk4::ScrolledWindow>()
                     {
                         sw.hadjustment().set_value(*x);
                         sw.vadjustment().set_value(*y);
                     }
                 }
                 PendingScrollCommand::ScrollIntoView { node_id, .. } => {
-                    if let Some(w) = self.widgets.get(node_id) {
+                    if let Some(m) = self.nodes.get(node_id) {
+                        let w = &m.widget;
                         let mut ancestor = w.parent();
                         while let Some(a) = ancestor {
                             if let Some(sw) = a.downcast_ref::<gtk4::ScrolledWindow>() {
@@ -1674,42 +3681,953 @@ impl FyreGtkReconciler {
     }
 
     /// Publishes live bounding frames & scroll metrics from `widget.compute_bounds()` into
-    /// `GeometrySnapshot` (`SPEC.md` §3.6 & §10.4).
+    /// `GeometrySnapshot` in deterministic pre-order (`SPEC.md` §3.6 & §10.4).
     pub fn sync_geometry(&self, store: &FyreNodeStore, geometry: &GeometrySnapshot) {
         geometry.reset();
-        for (z_idx, (&nid, widget)) in self.widgets.iter().enumerate() {
-            let rect = widget.compute_bounds(&self.root_container).map_or_else(
-                || {
-                    let (w, h) = (f64::from(widget.width().max(0)), f64::from(widget.height().max(0)));
-                    FyreRect::new(0.0, 0.0, w, h)
-                },
-                |b| {
-                    FyreRect::new(
-                        f64::from(b.x()),
-                        f64::from(b.y()),
-                        f64::from(b.width()),
-                        f64::from(b.height()),
-                    )
-                },
-            );
-            let scroll = widget.downcast_ref::<gtk4::ScrolledWindow>().map(|sw| {
-                let hadj = sw.hadjustment();
-                let vadj = sw.vadjustment();
-                FyreScrollMetrics {
-                    offset_x: hadj.value(),
-                    offset_y: vadj.value(),
-                    content_width: hadj.upper(),
-                    content_height: vadj.upper(),
-                    viewport_width: hadj.page_size(),
-                    viewport_height: vadj.page_size(),
-                }
-            });
+        for (z_idx, &nid) in self.paint_order.iter().enumerate() {
+            let Some(mounted) = self.nodes.get(&nid) else { continue };
             let txt = store.text_content(nid);
-            let text_opt = (!txt.is_empty()).then_some(txt.as_str());
-            #[allow(clippy::cast_possible_wrap)]
-            geometry.update_node(nid, rect, widget.is_visible(), z_idx as i64, scroll, text_opt);
+            publish_widget_geometry(
+                &self.root_container,
+                nid,
+                &mounted.widget,
+                z_idx,
+                &txt,
+                geometry,
+            );
         }
     }
+
+    fn schedule_post_layout_sync(
+        &self,
+        store: &FyreNodeStore,
+        scroll_commands: &[PendingScrollCommand],
+        geometry_arc: Option<Arc<GeometrySnapshot>>,
+    ) {
+        if !scroll_commands.is_empty() {
+            self.deferred_scroll_cmds
+                .borrow_mut()
+                .extend_from_slice(scroll_commands);
+        }
+        if let Some(arc) = geometry_arc {
+            *self.deferred_geometry_target.borrow_mut() = Some(arc);
+            let mut entries = self.deferred_geometry.borrow_mut();
+            entries.clear();
+            entries.reserve(self.paint_order.len());
+            for &nid in &self.paint_order {
+                if let Some(m) = self.nodes.get(&nid) {
+                    entries.push(DeferredGeometryEntry {
+                        node_id: nid,
+                        widget: m.widget.clone(),
+                        text: store.text_content(nid),
+                    });
+                }
+            }
+        }
+
+        if self.deferred_geometry_target.borrow().is_none()
+            && self.deferred_scroll_cmds.borrow().is_empty()
+        {
+            return;
+        }
+        self.post_layout_scheduled.set(true);
+        self.root_container.queue_draw();
+
+        // Fallback idle flush for cases where layout already settled with no pending paint.
+        let root_weak = self.root_container.downgrade();
+        let sched = Rc::clone(&self.post_layout_scheduled);
+        let geom_entries = Rc::clone(&self.deferred_geometry);
+        let geom_target = Rc::clone(&self.deferred_geometry_target);
+        let scroll_cmds = Rc::clone(&self.deferred_scroll_cmds);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(25), move || {
+            if !sched.get() {
+                return;
+            }
+            if let Some(root_w) = root_weak.upgrade()
+                && root_w.height() > 0
+            {
+                sched.set(false);
+                flush_deferred_post_layout(&root_w, &geom_entries, &geom_target, &scroll_cmds);
+            }
+        });
+    }
+}
+
+fn flush_deferred_post_layout(
+    root_w: &gtk4::Box,
+    geom_entries: &Rc<RefCell<Vec<DeferredGeometryEntry>>>,
+    geom_target: &Rc<RefCell<Option<Arc<GeometrySnapshot>>>>,
+    scroll_cmds: &Rc<RefCell<Vec<PendingScrollCommand>>>,
+) {
+    let cmds = std::mem::take(&mut *scroll_cmds.borrow_mut());
+    let entries = geom_entries.borrow();
+    if !cmds.is_empty() {
+        for cmd in &cmds {
+            match cmd {
+                PendingScrollCommand::ScrollTo { node_id, x, y, .. } => {
+                    if let Some(entry) = entries.iter().find(|e| e.node_id == *node_id)
+                        && let Some(sw) = entry.widget.downcast_ref::<gtk4::ScrolledWindow>()
+                    {
+                        sw.hadjustment().set_value(*x);
+                        sw.vadjustment().set_value(*y);
+                    }
+                }
+                PendingScrollCommand::ScrollIntoView { node_id, .. } => {
+                    if let Some(entry) = entries.iter().find(|e| e.node_id == *node_id) {
+                        let mut ancestor = entry.widget.parent();
+                        while let Some(a) = ancestor {
+                            if let Some(sw) = a.downcast_ref::<gtk4::ScrolledWindow>() {
+                                if let Some(bounds) = entry.widget.compute_bounds(sw) {
+                                    sw.vadjustment().set_value(f64::from(bounds.y()));
+                                }
+                                break;
+                            }
+                            ancestor = a.parent();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref geom) = *geom_target.borrow()
+        && !entries.is_empty()
+    {
+        geom.reset();
+        for (z_idx, entry) in entries.iter().enumerate() {
+            publish_widget_geometry(
+                root_w,
+                entry.node_id,
+                &entry.widget,
+                z_idx,
+                &entry.text,
+                geom,
+            );
+        }
+    }
+}
+
+impl Drop for FyreGtkReconciler {
+    fn drop(&mut self) {
+        MAIN_THREAD_EMITTERS.with(|map| {
+            map.borrow_mut().remove(&self.reconciler_id);
+        });
+        self.teardown_all_iterative();
+        if gtk4::is_initialized_main_thread()
+            && let Some(display) = gdk::Display::default()
+        {
+            gtk4::style_context_remove_provider_for_display(&display, &self.css_provider);
+        }
+    }
+}
+
+impl MountedNode {
+    fn new(
+        widget: gtk4::Widget,
+        node: &FyreNode,
+        mounted_children: Vec<FyreNodeId>,
+        dynamic: NodeDynamicState,
+    ) -> Self {
+        Self {
+            widget,
+            kind: node.kind,
+            tag: node.tag.clone(),
+            last_version: node.version,
+            last_style_version: node.style_version,
+            mounted_children,
+            applied_classes: Vec::new(),
+            has_focus_ctrl: false,
+            has_motion_ctrl: false,
+            has_key_ctrl: false,
+            has_click_ctrl: false,
+            on_click_event: Rc::new(RefCell::new(None)),
+            on_hover_event: Rc::new(RefCell::new(None)),
+            dynamic,
+            header_labels: Vec::new(),
+            inner_box: None,
+            spinner_requested: false,
+        }
+    }
+}
+
+// ============================================================================
+// Helper Functions
+// ============================================================================
+
+fn detach_from_parent(child: &gtk4::Widget) {
+    let Some(parent) = child.parent() else {
+        return;
+    };
+    if let Some(bx) = parent.downcast_ref::<gtk4::Box>() {
+        bx.remove(child);
+    } else if let Some(grid) = parent.downcast_ref::<gtk4::Grid>() {
+        grid.remove(child);
+    } else if let Some(ov) = parent.downcast_ref::<gtk4::Overlay>() {
+        if ov.child().as_ref() == Some(child) {
+            ov.set_child(None::<&gtk4::Widget>);
+        } else {
+            ov.remove_overlay(child);
+        }
+    } else if let Some(lb) = parent.downcast_ref::<gtk4::ListBox>() {
+        lb.remove(child);
+    } else if let Some(lbr) = parent.downcast_ref::<gtk4::ListBoxRow>() {
+        lbr.set_child(None::<&gtk4::Widget>);
+    } else if let Some(fb) = parent.downcast_ref::<gtk4::FlowBox>() {
+        fb.remove(child);
+    } else if let Some(fbc) = parent.downcast_ref::<gtk4::FlowBoxChild>() {
+        fbc.set_child(None::<&gtk4::Widget>);
+    } else if let Some(frame) = parent.downcast_ref::<gtk4::Frame>() {
+        frame.set_child(None::<&gtk4::Widget>);
+    } else if let Some(exp) = parent.downcast_ref::<gtk4::Expander>() {
+        exp.set_child(None::<&gtk4::Widget>);
+    } else if let Some(sw) = parent.downcast_ref::<gtk4::ScrolledWindow>() {
+        sw.set_child(None::<&gtk4::Widget>);
+    } else if let Some(vp) = parent.downcast_ref::<gtk4::Viewport>() {
+        vp.set_child(None::<&gtk4::Widget>);
+    } else if let Some(pop) = parent.downcast_ref::<gtk4::Popover>() {
+        pop.set_child(None::<&gtk4::Widget>);
+    } else if let Some(clamp) = parent.downcast_ref::<adw::Clamp>() {
+        clamp.set_child(None::<&gtk4::Widget>);
+    } else if let Some(sp) = parent.downcast_ref::<adw::StatusPage>() {
+        sp.set_child(None::<&gtk4::Widget>);
+    } else if let Some(pg) = parent.downcast_ref::<adw::PreferencesGroup>() {
+        pg.remove(child);
+    } else if let Some(ar) = parent.downcast_ref::<adw::ActionRow>() {
+        ar.remove(child);
+    } else if let Some(er) = parent.downcast_ref::<adw::ExpanderRow>() {
+        er.remove(child);
+    } else if let Some(hb) = parent.downcast_ref::<adw::HeaderBar>() {
+        hb.remove(child);
+    } else if let Some(np) = parent.downcast_ref::<adw::NavigationPage>() {
+        np.set_child(None::<&gtk4::Widget>);
+    } else if let Some(stack) = parent.downcast_ref::<gtk4::Stack>()
+        && let Some(nb) = stack.parent().and_then(|p| p.downcast::<gtk4::Notebook>().ok())
+        && let Some(page_num) = nb.page_num(child)
+    {
+        nb.remove_page(Some(page_num));
+    }
+}
+
+fn detach_mounted_children(mounted: &MountedNode) {
+    if let Some(bx) = mounted.widget.downcast_ref::<gtk4::Box>() {
+        while let Some(c) = bx.first_child() {
+            bx.remove(&c);
+        }
+    } else if let Some(grid) = mounted.widget.downcast_ref::<gtk4::Grid>() {
+        while let Some(c) = grid.first_child() {
+            grid.remove(&c);
+        }
+    } else if let Some(ov) = mounted.widget.downcast_ref::<gtk4::Overlay>() {
+        ov.set_child(None::<&gtk4::Widget>);
+        let mut cur = ov.first_child();
+        while let Some(c) = cur {
+            let next = c.next_sibling();
+            ov.remove_overlay(&c);
+            cur = next;
+        }
+    } else if let Some(nb) = mounted.widget.downcast_ref::<gtk4::Notebook>() {
+        while nb.n_pages() > 0 {
+            nb.remove_page(Some(0));
+        }
+    } else if let Some(lb) = mounted.widget.downcast_ref::<gtk4::ListBox>() {
+        while let Some(c) = lb.first_child() {
+            lb.remove(&c);
+        }
+    } else if let Some(fb) = mounted.widget.downcast_ref::<gtk4::FlowBox>() {
+        while let Some(c) = fb.first_child() {
+            fb.remove(&c);
+        }
+    } else if let Some(clamp) = mounted.widget.downcast_ref::<adw::Clamp>() {
+        clamp.set_child(None::<&gtk4::Widget>);
+    } else if let Some(sw) = mounted.widget.downcast_ref::<gtk4::ScrolledWindow>() {
+        sw.set_child(None::<&gtk4::Widget>);
+    } else if let Some(frame) = mounted.widget.downcast_ref::<gtk4::Frame>() {
+        frame.set_child(None::<&gtk4::Widget>);
+    } else if let Some(exp) = mounted.widget.downcast_ref::<gtk4::Expander>() {
+        exp.set_child(None::<&gtk4::Widget>);
+    } else if let Some(sp) = mounted.widget.downcast_ref::<adw::StatusPage>() {
+        sp.set_child(None::<&gtk4::Widget>);
+    }
+    if let Some(ref inner) = mounted.inner_box {
+        while let Some(c) = inner.first_child() {
+            inner.remove(&c);
+        }
+    }
+}
+
+fn is_invisible_head_node(node: &FyreNode) -> bool {
+    node.kind == FyreNodeKind::Element
+        && matches!(
+            node.tag.as_str(),
+            "head" | "meta" | "link" | "style" | "script" | "FontFace" | "title"
+        )
+}
+
+fn is_interactive_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "Button"
+            | "Link"
+            | "NavigationLink"
+            | "Toggle"
+            | "SwitchRow"
+            | "ActionRow"
+            | "ExpanderRow"
+            | "DisclosureGroup"
+            | "Checkbox"
+            | "Slider"
+            | "Stepper"
+            | "Picker"
+            | "TextField"
+            | "SecureField"
+            | "TextEditor"
+            | "SearchBar"
+            | "ColorPicker"
+            | "DatePicker"
+            | "Menu"
+            | "Popover"
+            | "List"
+            | "TabView"
+    )
+}
+
+/// Diffs & reorders children of a `gtk4::Box` in place without unparenting or touching unchanged
+/// sibling widgets — preserving keyboard focus, cursor position, and open popovers.
+fn reconcile_box_children(
+    container: &gtk4::Box,
+    header_labels: &[gtk4::Widget],
+    desired_children: &[gtk4::Widget],
+) {
+    let desired: Vec<&gtk4::Widget> = header_labels
+        .iter()
+        .chain(desired_children.iter())
+        .collect();
+
+    // 1. Remove any current child that is no longer in `desired`
+    let mut cur = container.first_child();
+    while let Some(child) = cur {
+        let next = child.next_sibling();
+        if !desired.contains(&&child) {
+            container.remove(&child);
+        }
+        cur = next;
+    }
+
+    // 2. Insert missing children and reorder ONLY out-of-position children
+    let container_w = container.upcast_ref::<gtk4::Widget>();
+    let mut prev: Option<&gtk4::Widget> = None;
+    for &w in &desired {
+        if w.parent().as_ref() != Some(container_w) {
+            detach_from_parent(w);
+            container.insert_child_after(w, prev);
+        } else {
+            let already_in_place = match prev {
+                None => container.first_child().as_ref() == Some(w),
+                Some(p) => p.next_sibling().as_ref() == Some(w),
+            };
+            if !already_in_place {
+                container.reorder_child_after(w, prev);
+            }
+        }
+        prev = Some(w);
+    }
+}
+
+fn reconcile_overlay_children(overlay: &gtk4::Overlay, desired_children: &[gtk4::Widget]) {
+    let base = desired_children.first();
+    if overlay.child().as_ref() != base {
+        if let Some(b) = base {
+            detach_from_parent(b);
+            overlay.set_child(Some(b));
+        } else {
+            overlay.set_child(None::<&gtk4::Widget>);
+        }
+    }
+    let desired_overlays = if desired_children.len() > 1 {
+        &desired_children[1..]
+    } else {
+        &[]
+    };
+    let mut cur = overlay.first_child();
+    while let Some(child) = cur {
+        let next = child.next_sibling();
+        let is_base = base.is_some_and(|b| b == &child);
+        if !is_base && !desired_overlays.iter().any(|o| o == &child) {
+            overlay.remove_overlay(&child);
+        }
+        cur = next;
+    }
+    for ow in desired_overlays {
+        if ow.parent().as_ref() != Some(overlay.upcast_ref::<gtk4::Widget>()) {
+            detach_from_parent(ow);
+            overlay.add_overlay(ow);
+        }
+    }
+}
+
+fn build_card_headers(node: &FyreNode, headers: &mut Vec<gtk4::Widget>) {
+    if let Some(title) = node.attr("title") {
+        let lbl = gtk4::Label::new(Some(title));
+        lbl.add_css_class("title-4");
+        lbl.set_xalign(0.0);
+        headers.push(lbl.upcast());
+    }
+    if let Some(sub) = node.attr("subtitle") {
+        let lbl = gtk4::Label::new(Some(sub));
+        lbl.add_css_class("dim-label");
+        lbl.set_xalign(0.0);
+        headers.push(lbl.upcast());
+    }
+}
+
+fn update_card_headers(node: &FyreNode, headers: &mut Vec<gtk4::Widget>) {
+    let title = node.attr("title");
+    let sub = node.attr("subtitle");
+    let expected_len = usize::from(title.is_some()) + usize::from(sub.is_some());
+    if headers.len() != expected_len {
+        headers.clear();
+        build_card_headers(node, headers);
+        return;
+    }
+    let mut idx = 0;
+    if let Some(t) = title {
+        if let Some(lbl) = headers.get(idx).and_then(|w| w.downcast_ref::<gtk4::Label>())
+            && lbl.text().as_str() != t
+        {
+            lbl.set_text(t);
+        }
+        idx += 1;
+    }
+    if let Some(s) = sub
+        && let Some(lbl) = headers.get(idx).and_then(|w| w.downcast_ref::<gtk4::Label>())
+        && lbl.text().as_str() != s
+    {
+        lbl.set_text(s);
+    }
+}
+
+fn update_modal_header(node: &FyreNode, headers: &mut Vec<gtk4::Widget>) {
+    match (node.attr("title"), headers.first()) {
+        (Some(title), Some(existing)) => {
+            if let Some(lbl) = existing.downcast_ref::<gtk4::Label>()
+                && lbl.text().as_str() != title
+            {
+                lbl.set_text(title);
+            }
+        }
+        (Some(title), None) => {
+            let lbl = gtk4::Label::new(Some(title));
+            lbl.add_css_class("title-3");
+            headers.push(lbl.upcast());
+        }
+        (None, Some(_)) => headers.clear(),
+        (None, None) => {}
+    }
+}
+
+fn apply_label_tag_classes(lbl: &gtk4::Label, node: &FyreNode) {
+    match node.tag.as_str() {
+        "Heading" | "Title" => {
+            let lvl = node.attr("level").and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
+            let cls = match lvl {
+                1 => "title-1",
+                2 => "title-2",
+                3 => "title-3",
+                _ => "title-4",
+            };
+            lbl.add_css_class(cls);
+        }
+        "Badge" => {
+            lbl.add_css_class("fyre-badge");
+            if let Some(v) = node.attr("variant") {
+                lbl.add_css_class(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_button_chrome(btn: &gtk4::Button, store: &FyreNodeStore, node: &FyreNode) {
+    let text = node
+        .attr("label")
+        .map(str::to_owned)
+        .unwrap_or_else(|| store.text_content(node.id));
+    if let Some(icon) = node.attr("icon") {
+        if text.is_empty() {
+            btn.set_icon_name(icon);
+        } else {
+            let content = adw::ButtonContent::builder()
+                .icon_name(icon)
+                .label(&text)
+                .build();
+            btn.set_child(Some(&content));
+        }
+    } else if btn.label().as_deref() != Some(text.as_str()) {
+        btn.set_label(&text);
+    }
+
+    for cls in ["suggested-action", "destructive-action", "flat", "pill"] {
+        btn.remove_css_class(cls);
+    }
+    match node.attr("variant").unwrap_or("") {
+        "suggested" | "primary" => btn.add_css_class("suggested-action"),
+        "destructive" | "danger" => btn.add_css_class("destructive-action"),
+        "flat" => btn.add_css_class("flat"),
+        "pill" => btn.add_css_class("pill"),
+        _ => {}
+    }
+}
+
+fn apply_menu_button_chrome(menu_btn: &gtk4::MenuButton, node: &FyreNode) {
+    match (node.attr("icon"), node.attr("label")) {
+        (Some(icon), Some(lbl)) if !lbl.is_empty() => {
+            let content = adw::ButtonContent::builder()
+                .icon_name(icon)
+                .label(lbl)
+                .build();
+            menu_btn.set_child(Some(&content));
+        }
+        (Some(icon), _) => {
+            menu_btn.set_icon_name(icon);
+        }
+        (None, Some(lbl)) => {
+            menu_btn.set_label(lbl);
+        }
+        (None, None) => {}
+    }
+}
+
+fn read_toggle_checked(node: &FyreNode, safe: &SafeAttributes<'_>) -> bool {
+    node.control_state
+        .as_ref()
+        .and_then(FyreControlState::as_checked)
+        .unwrap_or_else(|| {
+            if node.attr("isOn").is_some() {
+                safe.explicit_bool("isOn", false)
+            } else if node.attr("checked").is_some() {
+                safe.presence_bool("checked")
+            } else {
+                safe.presence_bool("active")
+            }
+        })
+}
+
+fn parse_picker_options(node: &FyreNode) -> Vec<String> {
+    node.attr("options")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_link_url(safe: &SafeAttributes<'_>, diags: &mut Vec<FyreDiagnostic>) -> Option<String> {
+    if safe.raw("destination").is_some() {
+        return safe.safe_url("destination", false, diags);
+    }
+    if safe.raw("href").is_some() {
+        return safe.safe_url("href", false, diags);
+    }
+    if safe.raw("uri").is_some() {
+        return safe.safe_url("uri", false, diags);
+    }
+    None
+}
+
+fn extract_internal_route(uri: &str) -> Option<String> {
+    if uri.starts_with('/') {
+        return Some(uri.to_owned());
+    }
+    if let Some(rest) = uri.strip_prefix("https://showcase.fyre.local") {
+        return Some(if rest.is_empty() { "/".to_owned() } else { rest.to_owned() });
+    }
+    None
+}
+
+fn parse_iso_date(raw: &str) -> Option<(i32, i32, i32)> {
+    let mut parts = raw.trim().split('-');
+    let y = parts.next()?.parse::<i32>().ok()?;
+    let m = parts.next()?.parse::<i32>().ok()?;
+    let d = parts.next()?.split('T').next()?.parse::<i32>().ok()?;
+    if (1..=9999).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+        Some((y, m, d))
+    } else {
+        None
+    }
+}
+
+fn sync_calendar_date(cal: &gtk4::Calendar, node: &FyreNode) {
+    let raw = node
+        .control_state
+        .as_ref()
+        .and_then(FyreControlState::as_date)
+        .or_else(|| node.attr("value"))
+        .or_else(|| node.attr("date"));
+    let Some(iso) = raw else { return };
+    let Some((y, m, d)) = parse_iso_date(iso) else { return };
+    let cur = cal.date();
+    if cur.year() == y && cur.month() == m && cur.day_of_month() == d {
+        return;
+    }
+    if let Ok(dt) = glib::DateTime::from_local(y, m, d, 0, 0, 0.0)
+        .or_else(|_| glib::DateTime::from_utc(y, m, d, 0, 0, 0.0))
+    {
+        #[allow(deprecated)]
+        cal.select_day(&dt);
+    }
+}
+
+fn apply_progress_view(
+    pb: &gtk4::ProgressBar,
+    node: &FyreNode,
+    safe: &SafeAttributes<'_>,
+    diags: &mut Vec<FyreDiagnostic>,
+) {
+    if safe.presence_bool("indeterminate") {
+        pb.pulse();
+    } else {
+        let total = safe.non_negative_f64("total", 1.0, diags).max(0.0001);
+        let raw = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::as_numeric)
+            .unwrap_or_else(|| safe.non_negative_f64("value", 0.0, diags));
+        pb.set_fraction((raw / total).clamp(0.0, 1.0));
+    }
+    if let Some(txt) = node.attr("text") {
+        pb.set_text(Some(txt));
+        pb.set_show_text(true);
+    } else {
+        pb.set_text(None);
+        pb.set_show_text(false);
+    }
+}
+
+fn apply_picture_style(pic: &gtk4::Picture, style: &ResolvedGtkStyle) {
+    pic.set_can_shrink(style.image_resizable || style.image_aspect_ratio.is_some());
+    if let Some(ref mode) = style.image_aspect_ratio {
+        let fit = match mode.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "fill" | "cover" => gtk4::ContentFit::Cover,
+            "scale-down" | "scaledown" => gtk4::ContentFit::ScaleDown,
+            "stretch" => gtk4::ContentFit::Fill,
+            _ => gtk4::ContentFit::Contain,
+        };
+        pic.set_content_fit(fit);
+    } else {
+        pic.set_content_fit(gtk4::ContentFit::Contain);
+    }
+}
+
+fn apply_text_align(widget: &gtk4::Widget, ta: GtkTextAlign) {
+    if let Some(lbl) = widget.downcast_ref::<gtk4::Label>() {
+        lbl.set_xalign(ta.to_xalign());
+        lbl.set_justify(ta.to_gtk_justification());
+    } else if let Some(tv) = widget.downcast_ref::<gtk4::TextView>() {
+        tv.set_justification(ta.to_gtk_justification());
+    } else if let Some(entry) = widget.downcast_ref::<gtk4::Entry>() {
+        gtk4::prelude::EditableExt::set_alignment(entry, ta.to_xalign());
+    }
+}
+
+fn normalize_cursor_name(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pointer" | "hand" => "pointer",
+        "text" | "ibeam" => "text",
+        "crosshair" => "crosshair",
+        "move" => "move",
+        "grab" => "grab",
+        "grabbing" => "grabbing",
+        "wait" | "progress" => "wait",
+        "not-allowed" | "forbidden" => "not-allowed",
+        "ew-resize" | "col-resize" => "ew-resize",
+        "ns-resize" | "row-resize" => "ns-resize",
+        "default" | "arrow" => "default",
+        _ => raw.trim(),
+    }
+}
+
+fn list_row_key(store: &FyreNodeStore, cid: FyreNodeId, idx: usize) -> String {
+    store
+        .node(cid)
+        .and_then(|c| c.attr("id").or_else(|| c.attr("title")))
+        .map(str::to_owned)
+        .unwrap_or_else(|| idx.to_string())
+}
+
+fn wrap_list_box_row(cw: &gtk4::Widget) -> gtk4::ListBoxRow {
+    detach_from_parent(cw);
+    if let Ok(existing_row) = cw.clone().downcast::<gtk4::ListBoxRow>() {
+        existing_row
+    } else {
+        let row = gtk4::ListBoxRow::new();
+        row.set_child(Some(cw));
+        row
+    }
+}
+
+fn collect_table_column_titles(store: &FyreNodeStore, node: &FyreNode) -> Vec<String> {
+    node.child_ids
+        .iter()
+        .filter_map(|&cid| store.node(cid))
+        .filter(|c| c.tag == "TableColumn")
+        .take(16)
+        .map(|c| c.attr("title").unwrap_or("").to_owned())
+        .collect()
+}
+
+fn collect_table_row_cells(store: &FyreNodeStore, node: &FyreNode) -> Vec<Vec<FyreNodeId>> {
+    node.child_ids
+        .iter()
+        .filter_map(|&cid| store.node(cid))
+        .filter(|c| c.tag == "TableRow")
+        .map(|r| r.child_ids.clone())
+        .collect()
+}
+
+fn async_phase_signature(phase: &AsyncImagePhase) -> String {
+    match phase {
+        AsyncImagePhase::Empty => "empty".to_owned(),
+        AsyncImagePhase::Success(c) => format!("ok:{}:{}x{}", c.url, c.width, c.height),
+        AsyncImagePhase::Failure(e) => format!("err:{e}"),
+    }
+}
+
+fn compute_shape_spec(
+    node: &FyreNode,
+    style: &ResolvedGtkStyle,
+    safe: &SafeAttributes<'_>,
+    diags: &mut Vec<FyreDiagnostic>,
+) -> (i32, i32, ShapeDrawSpec) {
+    let (w, h) = if node.tag == "Circle" {
+        if node.attr("diameter").is_some() {
+            let d = safe.non_negative_i32("diameter", 72, diags).max(16);
+            (d, d)
+        } else if node.attr("radius").is_some() {
+            let r = safe.non_negative_i32("radius", 36, diags).max(8);
+            (r.saturating_mul(2), r.saturating_mul(2))
+        } else {
+            let w = safe.non_negative_i32("width", 72, diags).max(16);
+            let h = safe.non_negative_i32("height", w, diags).max(16);
+            (w, h)
+        }
+    } else {
+        let w = safe.non_negative_i32("width", 120, diags).max(16);
+        let h = safe.non_negative_i32("height", 80, diags).max(16);
+        (w, h)
+    };
+
+    let fill_hex = style
+        .shape_fill
+        .clone()
+        .or_else(|| node.attr("fill").map(str::to_owned))
+        .unwrap_or_else(|| "#3584e4".to_owned());
+    let fill = gdk::RGBA::parse(&fill_hex)
+        .unwrap_or_else(|_| gdk::RGBA::new(0.21, 0.52, 0.89, 1.0));
+
+    let stroke = style
+        .shape_stroke
+        .as_ref()
+        .and_then(|(c, sw)| gdk::RGBA::parse(c).ok().map(|rgba| (rgba, *sw)))
+        .or_else(|| {
+            node.attr("stroke").and_then(|c| {
+                let sw = safe.non_negative_f64("strokeWidth", 2.0, diags);
+                gdk::RGBA::parse(c).ok().map(|rgba| (rgba, sw))
+            })
+        });
+
+    let corner_radius = safe.non_negative_f64("cornerRadius", 12.0, diags);
+    (
+        w,
+        h,
+        ShapeDrawSpec {
+            kind: node.tag.clone(),
+            fill,
+            stroke,
+            corner_radius,
+        },
+    )
+}
+
+fn draw_shape_cairo(cr: &gtk4::cairo::Context, spec: &ShapeDrawSpec, wf: f64, hf: f64) {
+    if wf <= 0.0 || hf <= 0.0 {
+        return;
+    }
+    let inset = spec.stroke.map_or(0.0, |(_, sw)| sw / 2.0);
+    let iw = (wf - inset * 2.0).max(1.0);
+    let ih = (hf - inset * 2.0).max(1.0);
+
+    if spec.kind == "Canvas" {
+        draw_canvas_primitives(cr, spec, wf, hf, inset, iw, ih);
+        return;
+    }
+
+    match spec.kind.as_str() {
+        "Circle" => {
+            let r = (iw.min(ih) / 2.0).max(1.0);
+            cr.new_sub_path();
+            cr.arc(wf / 2.0, hf / 2.0, r, 0.0, std::f64::consts::TAU);
+            cr.close_path();
+        }
+        "Capsule" => {
+            let r = ih / 2.0;
+            draw_rounded_rect(cr, inset, inset, iw, ih, r);
+        }
+        "RoundedRectangle" => {
+            draw_rounded_rect(
+                cr,
+                inset,
+                inset,
+                iw,
+                ih,
+                spec.corner_radius.min(iw.min(ih) / 2.0),
+            );
+        }
+        _ => {
+            cr.rectangle(inset, inset, iw, ih);
+        }
+    }
+
+    cr.set_source_rgba(
+        f64::from(spec.fill.red()),
+        f64::from(spec.fill.green()),
+        f64::from(spec.fill.blue()),
+        f64::from(spec.fill.alpha()),
+    );
+    if let Some((stroke_rgba, stroke_w)) = spec.stroke
+        && stroke_w > 0.0
+    {
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(
+            f64::from(stroke_rgba.red()),
+            f64::from(stroke_rgba.green()),
+            f64::from(stroke_rgba.blue()),
+            f64::from(stroke_rgba.alpha()),
+        );
+        cr.set_line_width(stroke_w);
+        let _ = cr.stroke();
+    } else {
+        let _ = cr.fill();
+    }
+}
+
+/// Draws rich multi-primitive vector graphics on `<Canvas>` using Cairo paths, grids,
+/// cubic Bézier curves, and geometric primitives.
+fn draw_canvas_primitives(
+    cr: &gtk4::cairo::Context,
+    spec: &ShapeDrawSpec,
+    wf: f64,
+    hf: f64,
+    inset: f64,
+    iw: f64,
+    ih: f64,
+) {
+    // 1. Rounded canvas backing surface
+    draw_rounded_rect(cr, inset, inset, iw, ih, 8.0);
+    cr.set_source_rgba(0.11, 0.14, 0.20, 0.92);
+    let _ = cr.fill_preserve();
+    let (br, bg, bb, ba) = spec.stroke.map_or(
+        (
+            f64::from(spec.fill.red()),
+            f64::from(spec.fill.green()),
+            f64::from(spec.fill.blue()),
+            0.55,
+        ),
+        |(c, _)| (f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), f64::from(c.alpha())),
+    );
+    cr.set_source_rgba(br, bg, bb, ba);
+    cr.set_line_width(spec.stroke.map_or(1.5, |(_, w)| w.max(1.0)));
+    let _ = cr.stroke();
+
+    // 2. Subtle vector grid
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+    cr.set_line_width(1.0);
+    let cols = 4;
+    let rows = 3;
+    for i in 1..cols {
+        let x = wf * (f64::from(i) / f64::from(cols));
+        cr.move_to(x, 6.0);
+        cr.line_to(x, hf - 6.0);
+    }
+    for j in 1..rows {
+        let y = hf * (f64::from(j) / f64::from(rows));
+        cr.move_to(6.0, y);
+        cr.line_to(wf - 6.0, y);
+    }
+    let _ = cr.stroke();
+
+    // 3. Geometric polygon accent (triangle)
+    cr.move_to(wf * 0.16, hf * 0.78);
+    cr.line_to(wf * 0.30, hf * 0.28);
+    cr.line_to(wf * 0.44, hf * 0.78);
+    cr.close_path();
+    cr.set_source_rgba(
+        f64::from(spec.fill.red()),
+        f64::from(spec.fill.green()),
+        f64::from(spec.fill.blue()),
+        0.35,
+    );
+    let _ = cr.fill();
+
+    // 4. Smooth cubic Bézier vector curve across the canvas
+    cr.move_to(wf * 0.10, hf * 0.70);
+    cr.curve_to(wf * 0.32, hf * 0.15, wf * 0.62, hf * 0.88, wf * 0.90, hf * 0.26);
+    cr.set_source_rgba(
+        f64::from(spec.fill.red()),
+        f64::from(spec.fill.green()),
+        f64::from(spec.fill.blue()),
+        f64::from(spec.fill.alpha()),
+    );
+    cr.set_line_width(2.5);
+    let _ = cr.stroke();
+
+    // 5. Endpoint highlight circle
+    cr.new_sub_path();
+    cr.arc(wf * 0.90, hf * 0.26, 4.5, 0.0, std::f64::consts::TAU);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+    let _ = cr.fill();
+}
+
+fn publish_widget_geometry(
+    root_container: &gtk4::Box,
+    nid: FyreNodeId,
+    widget: &gtk4::Widget,
+    z_idx: usize,
+    txt: &str,
+    geometry: &GeometrySnapshot,
+) {
+    let rect = widget.compute_bounds(root_container).map_or_else(
+        || {
+            let (w, h) = (
+                f64::from(widget.width().max(0)),
+                f64::from(widget.height().max(0)),
+            );
+            FyreRect::new(0.0, 0.0, w, h)
+        },
+        |b| {
+            FyreRect::new(
+                f64::from(b.x()),
+                f64::from(b.y()),
+                f64::from(b.width()),
+                f64::from(b.height()),
+            )
+        },
+    );
+    let scroll = widget.downcast_ref::<gtk4::ScrolledWindow>().map(|sw| {
+        let hadj = sw.hadjustment();
+        let vadj = sw.vadjustment();
+        FyreScrollMetrics {
+            offset_x: hadj.value(),
+            offset_y: vadj.value(),
+            content_width: hadj.upper(),
+            content_height: vadj.upper(),
+            viewport_width: hadj.page_size(),
+            viewport_height: vadj.page_size(),
+        }
+    });
+    let text_opt = (!txt.is_empty()).then_some(txt);
+    #[allow(clippy::cast_possible_wrap)]
+    geometry.update_node(nid, rect, widget.is_visible(), z_idx as i64, scroll, text_opt);
 }
 
 fn find_slot_child(store: &FyreNodeStore, parent: &FyreNode, slot_name: &str) -> Option<FyreNodeId> {
@@ -1778,5 +4696,24 @@ const BASE_FYRE_GTK_CSS: &str = r#"
 .fyre-node-highlight-overlay {
   border: 2px solid #3584e4;
   background-color: rgba(53, 132, 228, 0.14);
+}
+.fyre-lifecycle-scrim {
+  background-color: rgba(0, 0, 0, 0.52);
+  padding: 24px;
+}
+.fyre-lifecycle-card {
+  background-color: @window_bg_color;
+  color: @window_fg_color;
+  border-radius: 16px;
+  padding: 20px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.fyre-lifecycle-replace {
+  background-color: @window_bg_color;
+  color: @window_fg_color;
+}
+.fyre-fullscreen-cover {
+  background-color: @window_bg_color;
+  color: @window_fg_color;
 }
 "#;

@@ -41,6 +41,7 @@ pub const GTK_VSS: &str = r#"/* Fyre GTK 4 + Libadwaita Dialect Stylesheet (text
 @layer base {
   body {
     padding(16);
+    color(var(--fyre-text-primary));
   }
 
   Heading {
@@ -52,6 +53,7 @@ pub const GTK_VSS: &str = r#"/* Fyre GTK 4 + Libadwaita Dialect Stylesheet (text
 @layer components {
   .hero-card {
     background(var(--fyre-surface-elevated));
+    color(var(--fyre-text-primary));
     border_radius(var(--fyre-radius-md));
     border(1, var(--fyre-border));
     padding(var(--fyre-pad-md));
@@ -64,6 +66,7 @@ pub const GTK_VSS: &str = r#"/* Fyre GTK 4 + Libadwaita Dialect Stylesheet (text
 
   .metric-card {
     background(var(--fyre-surface));
+    color(var(--fyre-text-primary));
     border_radius(var(--fyre-radius-sm));
     border(1, var(--fyre-border));
     padding(12);
@@ -80,6 +83,7 @@ pub const GTK_VSS: &str = r#"/* Fyre GTK 4 + Libadwaita Dialect Stylesheet (text
     background(#ff0000);
     reset;
     background(var(--fyre-surface-elevated));
+    color(var(--fyre-text-primary));
     border_radius(10);
     padding(10);
   }

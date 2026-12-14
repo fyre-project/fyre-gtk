@@ -92,4 +92,100 @@ fn benchmark_200_op_burst_succeeds() {
     ctrl.navigate_to_route("/benchmark");
     let us = ctrl.run_benchmark_burst();
     assert!(us < 5_000_000, "200-op burst took unusually long: {us} µs");
+    assert_eq!(ctrl.last_bench_us(), us);
+
+    // Verify visible summary text and card subtitle updated (NOT stuck at "0 µs"!)
+    let session = ctrl.engine().session(ctrl.tab_id()).expect("session");
+    let summary_id = session.store.find_by_xml_id("bench-summary").expect("bench-summary");
+    let summary_txt = session.store.text_content(summary_id);
+    assert!(
+        summary_txt.contains(&format!("{us} µs")),
+        "expected visible benchmark summary to contain '{us} µs', got '{summary_txt}'"
+    );
+    let card_id = session.store.find_by_xml_id("bench-card").expect("bench-card");
+    let card_sub = session.store.node(card_id).unwrap().attr("subtitle").unwrap_or("");
+    assert!(
+        card_sub.contains(&format!("{us} µs")),
+        "expected card subtitle to contain '{us} µs', got '{card_sub}'"
+    );
+}
+
+#[test]
+fn showcase_honesty_media_png_typography_sfnt_buttons_lifecycle_and_light_inspector() {
+    // 1. /media embedded PNG has valid PNG signature & 280x96 dimensions
+    let png = fyre_showcase_kit::fixtures::demo_banner_png_bytes();
+    assert_eq!(fyre_gtk::sniff_image_dimensions(&png), Some((280, 96)));
+
+    // 2. /typography embedded SFNT is structurally valid and registers cleanly
+    let sfnt = fyre_showcase_kit::fixtures::demo_sfnt_font_bytes();
+    assert!(fyre_gtk::is_valid_sfnt(&sfnt));
+    assert!(sfnt.len() > 256, "expected real multi-table SFNT, got {} bytes", sfnt.len());
+
+    let mut ctrl = ShowcaseController::new(FyreClientProfile::gnome_wayland_dark());
+    ctrl.navigate_to_route("/typography");
+    assert!(
+        ctrl.engine().font_registry().match_face("FyreDisplay", 700, fyre_bridge::FyreFontStyle::Normal).is_some(),
+        "expected /typography <FontFace> to register FyreDisplay cleanly"
+    );
+
+    // 3. /media image loader returns Success with embedded PNG
+    let mut diags = Vec::new();
+    match ctrl
+        .engine()
+        .image_loader()
+        .load_phase("https://cdn.fyre.local/demo-banner.png", None, &mut diags)
+    {
+        fyre_gtk::AsyncImagePhase::Success(img) => {
+            assert_eq!((img.width, img.height), (280, 96));
+        }
+        other => panic!("expected Success for /media banner, got {other:?}"),
+    }
+    assert!(diags.is_empty());
+
+    // 4. /buttons menu-copy actually writes to fyre.clipboard
+    ctrl.navigate_to_route("/buttons");
+    let copy_id = ctrl
+        .engine()
+        .session(ctrl.tab_id())
+        .unwrap()
+        .store
+        .find_by_xml_id("menu-copy")
+        .expect("menu-copy");
+    ctrl.handle_reconciler_events(vec![fyre_gtk::GtkReconcilerEvent::Input(
+        fyre_bridge::FyreInputEvent::Activate { node_id: copy_id },
+    )]);
+    let clip = ctrl
+        .engine()
+        .host()
+        .invoke_capability("fyre.clipboard", "readString", "{}")
+        .expect("read clipboard");
+    assert!(clip.contains("https://fyre.dev/spec"), "clipboard was: {clip}");
+
+    // 5. /lifecycle Tier-1 <head> templates resolve as LiveHead under https://showcase.fyre.local
+    ctrl.navigate_to_route("/lifecycle");
+    let err_btn_id = ctrl
+        .engine()
+        .session(ctrl.tab_id())
+        .unwrap()
+        .store
+        .find_by_xml_id("btn-sim-error")
+        .expect("btn-sim-error");
+    ctrl.handle_reconciler_events(vec![fyre_gtk::GtkReconcilerEvent::Input(
+        fyre_bridge::FyreInputEvent::Activate { node_id: err_btn_id },
+    )]);
+    let (tpl, tier) = ctrl
+        .engine()
+        .session(ctrl.tab_id())
+        .unwrap()
+        .active_lifecycle
+        .as_ref()
+        .expect("active lifecycle template after 503");
+    assert_eq!(*tier, fyre_bridge::FyreLifecycleTemplateTier::LiveHead);
+    assert_eq!(tpl.presentation, fyre_bridge::FyreLifecyclePresentation::Replace);
+
+    // 6. Light Mode Source Inspector uses dark high-contrast ink (no invisible white text!)
+    let light_vml = fyre_showcase_kit::highlight_vml_pango_themed("<Card title=\"Hi\"/>", false);
+    assert!(light_vml.contains("#116329") && light_vml.contains("#0550ae"));
+    let light_vss = fyre_showcase_kit::highlight_vss_pango_themed("padding(16);", false);
+    assert!(light_vss.contains("#1f2328") && !light_vss.contains("#e6edf3"));
 }

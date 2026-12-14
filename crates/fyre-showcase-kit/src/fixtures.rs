@@ -337,13 +337,13 @@ pub fn route_graphics() -> String {
     wrap_vml(
         "Graphics & Shapes",
         "",
-        r#"        <Card class="hero-card" title="GTK 4 Cairo Shapes &amp; DrawingArea" subtitle="Context-specific Shape modifiers (fill, stroke) enforced via VSS §11">
+        r#"        <Card class="hero-card" title="GTK 4 Cairo Shapes &amp; DrawingArea" subtitle="Context-specific Shape modifiers (fill, stroke) rendered directly in Cairo">
           <HStack spacing="16">
             <Rectangle width="96" height="72" style="fill(#3584e4); stroke(#99c1f1, 2)" />
-            <RoundedRectangle width="96" height="72" cornerRadius="16" style="fill(#2ec27e)" />
-            <Circle width="72" height="72" style="fill(#e5a50a)" />
-            <Capsule width="120" height="48" style="fill(#9141ac)" />
-            <Canvas width="96" height="72" style="fill(#e01b24)" />
+            <RoundedRectangle width="96" height="72" cornerRadius="16" style="fill(#2ec27e); stroke(#8ff0a4, 2)" />
+            <Circle diameter="72" style="fill(#e5a50a); stroke(#f9f06b, 2)" />
+            <Capsule width="120" height="48" style="fill(#9141ac); stroke(#dc8add, 2)" />
+            <Canvas width="144" height="84" style="fill(#3584e4); stroke(#62a0ea, 2)" />
           </HStack>
         </Card>"#,
     )
@@ -353,10 +353,11 @@ pub fn route_graphics() -> String {
 #[must_use]
 pub fn route_animations(reduced_motion: bool) -> String {
     let status = if reduced_motion {
-        "Reduced Motion ACTIVE — CSS transitions & animations minimized."
+        "Reduced Motion ACTIVE — CSS transitions, GTK animations &amp; spinners paused."
     } else {
-        "Full Motion ENABLED — Smooth GTK CSS transitions active."
+        "Full Motion ENABLED — Smooth GTK CSS transitions &amp; spinners active."
     };
+    let spinning = if reduced_motion { "false" } else { "true" };
     wrap_vml(
         "Motion & Animations",
         "",
@@ -364,8 +365,8 @@ pub fn route_animations(reduced_motion: bool) -> String {
             r#"        <Card class="hero-card" title="Declarative Motion &amp; Reduced-Motion Sync" subtitle="{status}">
           <VStack spacing="12">
             <HStack spacing="10">
-              <Spinner spinning="true" />
-              <Text style="transition('all 200ms ease-out')">Animated surface synced with ClientProfile.reduced_motion.</Text>
+              <Spinner id="anim-spinner" spinning="{spinning}" />
+              <Text style="transition('all 200ms ease-out')">Animated surface synced with ClientProfile.reduced_motion &amp; gtk-enable-animations.</Text>
             </HStack>
             <Button id="btn-toggle-reduced-motion" label="Toggle Reduced Motion" variant="suggested" />
           </VStack>
@@ -515,12 +516,18 @@ pub fn route_benchmark(last_us: u128) -> String {
             "            <ActionRow id=\"bench-row-{i}\" title=\"Row #{i}\" subtitle=\"Idle\" />\n"
         ));
     }
+    let summary = if last_us == 0 {
+        "Click 'Run 200-Op Diff Burst' to measure live 200-op incremental reconcile timing.".to_owned()
+    } else {
+        format!("Last 200-op incremental burst: {last_us} µs")
+    };
     wrap_vml(
         "Benchmark & Diff Stress",
         "",
         &format!(
-            r#"        <Card class="hero-card" title="200-Op Incremental Diff Benchmark" subtitle="Last burst duration: {last_us} µs">
+            r#"        <Card id="bench-card" class="hero-card" title="200-Op Incremental Diff Benchmark" subtitle="Last burst duration: {last_us} µs">
           <VStack spacing="8">
+            <Text id="bench-summary">{summary}</Text>
             <Button id="btn-run-burst" label="Run 200-Op Diff Burst" variant="suggested" />
             <PreferencesGroup title="Live Mutation Targets">
 {rows}            </PreferencesGroup>
@@ -528,6 +535,286 @@ pub fn route_benchmark(last_us: u128) -> String {
         </Card>"#
         ),
     )
+}
+
+/// Builds a valid, zero-dependency 280×96 RGBA PNG banner for `/media`'s `<AsyncImage>` demo
+/// so `gdk::Texture::from_bytes` decodes a real visual graphic without external assets.
+#[must_use]
+pub fn demo_banner_png_bytes() -> Vec<u8> {
+    let width: u32 = 280;
+    let height: u32 = 96;
+    let row_bytes = (width as usize) * 4 + 1;
+    let mut raw = Vec::with_capacity(row_bytes * height as usize);
+
+    for y in 0..height {
+        raw.push(0u8); // PNG filter type 0 (None)
+        let yf = f64::from(y) / f64::from(height);
+        for x in 0..width {
+            let xf = f64::from(x) / f64::from(width);
+            // Fyre faceted orange-coral to Adwaita cobalt gradient with geometric diagonal facet
+            let facet = if (xf * 0.75 + yf * 0.45) > 0.58 { 1.12 } else { 0.92 };
+            let r = ((255.0 * (1.0 - xf) + 53.0 * xf) * facet).clamp(0.0, 255.0);
+            let g = ((94.0 * (1.0 - xf) + 132.0 * xf + 28.0 * (1.0 - yf)) * facet).clamp(0.0, 255.0);
+            let b = ((38.0 * (1.0 - xf) + 228.0 * xf) * facet).clamp(0.0, 255.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                raw.push(r as u8);
+                raw.push(g as u8);
+                raw.push(b as u8);
+                raw.push(255u8);
+            }
+        }
+    }
+
+    // Wrap raw scanlines in valid RFC 1950 zlib stream using uncompressed DEFLATE blocks
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let remaining = raw.len() - offset;
+        let block_len = remaining.min(65_535);
+        let is_final = offset + block_len == raw.len();
+        zlib.push(u8::from(is_final));
+        #[allow(clippy::cast_possible_truncation)]
+        let len_u16 = block_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + block_len]);
+        offset += block_len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 128);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // RGBA color type
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    write_png_chunk(&mut png, *b"IHDR", &ihdr);
+    write_png_chunk(&mut png, *b"IDAT", &zlib);
+    write_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+/// Builds a compact, structurally valid TrueType SFNT (`.ttf`) font for `"FyreDisplay"` with
+/// accurate OpenType table directory, required tables (`cmap`, `glyf`, `head`, `hhea`, `hmtx`,
+/// `loca`, `maxp`, `name`, `post`), and exact SFNT table + `head.checkSumAdjustment` checksums.
+#[must_use]
+pub fn demo_sfnt_font_bytes() -> Vec<u8> {
+    // 1. `head` table (54 bytes; magic 0x5F0F3CF5, unitsPerEm = 1000, indexToLocFormat = 0 short)
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]); // major/minor 1.0
+    head[4..8].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]); // fontRevision 1.0
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+    head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes()); // flags
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+    head[36..38].copy_from_slice(&0i16.to_be_bytes()); // xMin
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes()); // yMin
+    head[40..42].copy_from_slice(&600i16.to_be_bytes()); // xMax
+    head[42..44].copy_from_slice(&800i16.to_be_bytes()); // yMax
+    head[46..48].copy_from_slice(&8u16.to_be_bytes()); // lowestRecPPEM
+    head[48..50].copy_from_slice(&2i16.to_be_bytes()); // fontDirectionHint
+
+    // 2. `hhea` table (36 bytes)
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+    hhea[10..12].copy_from_slice(&600u16.to_be_bytes()); // advanceWidthMax
+    hhea[34..36].copy_from_slice(&1u16.to_be_bytes()); // numberOfHMetrics
+
+    // 3. `maxp` table (version 1.0, 32 bytes, 1 glyph `.notdef`)
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+    maxp[4..6].copy_from_slice(&1u16.to_be_bytes()); // numGlyphs = 1
+
+    // 4. `hmtx` table (4 bytes: 1 metric = advance 600, lsb 0)
+    let mut hmtx = Vec::with_capacity(4);
+    hmtx.extend_from_slice(&600u16.to_be_bytes());
+    hmtx.extend_from_slice(&0i16.to_be_bytes());
+
+    // 5. `loca` (short format: 2 entries = 4 bytes) & `glyf` (4 zero bytes for empty .notdef)
+    let loca = vec![0u8; 4];
+    let glyf = vec![0u8; 4];
+
+    // 6. `post` table (format 3.0, 32 bytes)
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&[0x00, 0x03, 0x00, 0x00]);
+
+    // 7. `cmap` table (minimal format 4 subtable mapping BMP space -> glyph 0)
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+    // Format 4 subtable (32 bytes, 1 end-sentinel segment 0xFFFF)
+    cmap.extend_from_slice(&4u16.to_be_bytes()); // format
+    cmap.extend_from_slice(&32u16.to_be_bytes()); // length
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // language
+    cmap.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 = 2 * 2
+    cmap.extend_from_slice(&2u16.to_be_bytes()); // searchRange
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // entrySelector
+    cmap.extend_from_slice(&2u16.to_be_bytes()); // rangeShift
+    cmap.extend_from_slice(&0x0020u16.to_be_bytes()); // endCode[0] = ' '
+    cmap.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[1]
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    cmap.extend_from_slice(&0x0020u16.to_be_bytes()); // startCode[0]
+    cmap.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[1]
+    cmap.extend_from_slice(&(-32i16).to_be_bytes()); // idDelta[0] -> 0
+    cmap.extend_from_slice(&1i16.to_be_bytes()); // idDelta[1] -> 0
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+
+    // 8. `name` table naming the family "FyreDisplay" (Windows Unicode BMP UTF-16BE)
+    let family_utf16: Vec<u8> = "FyreDisplay"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let subfam_utf16: Vec<u8> = "Bold"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let mut name = Vec::new();
+    let records: [(u16, &[u8]); 3] = [
+        (1, &family_utf16), // Font Family
+        (2, &subfam_utf16), // Font Subfamily
+        (4, &family_utf16), // Full Font Name
+    ];
+    let header_len = 6 + records.len() * 12;
+    name.extend_from_slice(&0u16.to_be_bytes()); // format 0
+    #[allow(clippy::cast_possible_truncation)]
+    name.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    #[allow(clippy::cast_possible_truncation)]
+    name.extend_from_slice(&(header_len as u16).to_be_bytes());
+    let mut str_offset = 0u16;
+    for (name_id, bytes) in &records {
+        name.extend_from_slice(&3u16.to_be_bytes()); // platformID Windows
+        name.extend_from_slice(&1u16.to_be_bytes()); // encodingID Unicode BMP
+        name.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+        name.extend_from_slice(&name_id.to_be_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        let blen = bytes.len() as u16;
+        name.extend_from_slice(&blen.to_be_bytes());
+        name.extend_from_slice(&str_offset.to_be_bytes());
+        str_offset = str_offset.saturating_add(blen);
+    }
+    for (_, bytes) in &records {
+        name.extend_from_slice(bytes);
+    }
+
+    // Assemble sorted SFNT table directory
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+        (*b"name", name),
+        (*b"post", post),
+    ];
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    #[allow(clippy::cast_possible_truncation)]
+    let num_tables = tables.len() as u16;
+    let entry_selector = (num_tables.ilog2()) as u16;
+    let search_range = (1u16 << entry_selector) * 16;
+    let range_shift = num_tables * 16 - search_range;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // sfntVersion TrueType
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut next_offset = 12usize + tables.len() * 16;
+    let mut head_offset = 0usize;
+    for (tag, data) in &tables {
+        if tag == b"head" {
+            head_offset = next_offset;
+        }
+        let checksum = sfnt_checksum(data);
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        out.extend_from_slice(&(next_offset as u32).to_be_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        next_offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+
+    // Write `head.checkSumAdjustment = 0xB1B0AFBA - whole_font_checksum`
+    let whole_sum = sfnt_checksum(&out);
+    let adj = 0xB1B0_AFBAu32.wrapping_sub(whole_sum);
+    if head_offset + 12 <= out.len() {
+        out[head_offset + 8..head_offset + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+    out
+}
+
+fn sfnt_checksum(bytes: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = bytes.get(i + 1).copied().unwrap_or(0);
+        let b2 = bytes.get(i + 2).copied().unwrap_or(0);
+        let b3 = bytes.get(i + 3).copied().unwrap_or(0);
+        sum = sum.wrapping_add(u32::from_be_bytes([b0, b1, b2, b3]));
+        i += 4;
+    }
+    sum
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    #[allow(clippy::cast_possible_truncation)]
+    let len = data.len() as u32;
+    out.extend_from_slice(&len.to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
 }
 
 fn escape_xml(raw: &str) -> String {

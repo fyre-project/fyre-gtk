@@ -558,6 +558,7 @@ pub fn infer_control_state(
                 .or_else(|| attributes.get("checked"))
                 .or_else(|| attributes.get("active"))
                 .or_else(|| attributes.get("isExpanded"))
+                .or_else(|| attributes.get("expanded"))
                 .or_else(|| attributes.get("aria-checked"))
                 .map(|v| parse_bool_attr(v))
                 .unwrap_or(false);

@@ -666,9 +666,12 @@ unsafe extern "C" fn stack_probe_trampoline(ctx: *mut c_void, stmt: CraneBytes) 
     if ctx.is_null() {
         return false;
     }
-    // SAFETY: `ctx` points to a live `StackProbeCtx` for the synchronous `crane_vss_resolve` call.
-    let state = unsafe { &*(ctx.cast::<StackProbeCtx<'_>>()) };
-    std::str::from_utf8(unsafe { stmt.as_slice() }).is_ok_and(|t| (state.func)(t))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ctx` points to a live `StackProbeCtx` for the synchronous `crane_vss_resolve` call.
+        let state = unsafe { &*(ctx.cast::<StackProbeCtx<'_>>()) };
+        std::str::from_utf8(unsafe { stmt.as_slice() }).is_ok_and(|t| (state.func)(t))
+    }))
+    .unwrap_or(false)
 }
 
 pub fn vss_resolve(
