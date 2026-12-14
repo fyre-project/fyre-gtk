@@ -3,10 +3,13 @@
 use std::time::Instant;
 
 use fyre_bridge::{
-    FyreClientProfile, FyreNodeId, FyreSubtreeNode, FyreTabId, RenderCommit, RenderOp,
-    decode_render_commit, encode_render_commit,
+    FyreNodeId, FyreSubtreeNode, FyreTabId, RenderCommit, RenderOp, decode_render_commit,
+    encode_render_commit,
 };
-use fyre_gtk::{FyreNodeStore, GtkModifierEngine, parse_modifier_chain_uncached};
+use fyre_gtk::{
+    FyreNodeStore, GtkModifierEngine, gtk_profile_gnome_wayland_dark,
+    parse_modifier_chain_uncached,
+};
 use fyre_showcase_kit::ShowcaseController;
 
 /// Runs all 4 normative Fyre performance benchmarks and asserts Release budgets.
@@ -37,7 +40,7 @@ pub fn run_benchmarks() -> Result<(), String> {
     println!("  [2] Modifier 512-LRU hit:              {lru_avg_us:.3} µs/op (budget < 1 µs)");
 
     // 3. 200-op incremental RenderCommit apply on /benchmark
-    let mut ctrl = ShowcaseController::new(FyreClientProfile::gnome_wayland_dark());
+    let mut ctrl = ShowcaseController::new(gtk_profile_gnome_wayland_dark());
     ctrl.navigate_to_route("/benchmark");
     let burst_us = ctrl.run_benchmark_burst();
     println!("  [3] 200-op incremental diff burst:     {burst_us} µs total");
@@ -54,7 +57,7 @@ pub fn run_benchmarks() -> Result<(), String> {
         sequence: 1,
         timestamp_ns: 0,
         style_table: Vec::new(),
-        ops: vec![RenderOp::ResetDocument { root: deep_root }],
+        ops: vec![RenderOp::ReplaceRoot { root: deep_root }],
         diagnostics: Vec::new(),
     };
     let t3 = Instant::now();

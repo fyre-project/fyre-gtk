@@ -1,6 +1,7 @@
 //! Zero-dependency native GTK 4 + Libadwaita VSS `ModifierParser`, bounded 512-entry LRU cache,
 //! DoS budgets (`FYRE-MOD-004`), VSS §11 context partitioning (`FYRE-MOD-003`), lock-free
-//! `@supports` signature probe, and scoped GTK 4 CSS compiler (`SPEC.md` §6).
+//! `@supports` signature probe, hardened CSS injection validation, UTF-8-safe lexer, and
+//! scoped GTK 4 CSS compiler (`SPEC.md` §6 & §11.1).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -22,6 +23,149 @@ const DISALLOWED_HOST_KEYWORDS: [&str; 12] = [
     "struct", "fn", "func", "let", "var", "if", "else", "for", "while", "switch", "match", "impl",
 ];
 
+/// Allowlisted CSS dimension units for modifier literals.
+const ALLOWED_CSS_UNITS: [&str; 12] = [
+    "px", "pt", "em", "rem", "%", "vw", "vh", "deg", "rad", "ms", "s", "fr",
+];
+
+/// Allowlisted CSS border line styles.
+const ALLOWED_BORDER_STYLES: [&str; 10] = [
+    "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset",
+];
+
+/// Validates a single CSS class identifier (`[A-Za-z_-][A-Za-z0-9_-]*`, max 128 bytes).
+#[must_use]
+pub fn is_safe_css_class(token: &str) -> bool {
+    if token.is_empty() || token.len() > 128 {
+        return false;
+    }
+    let bytes = token.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' || bytes[0] == b'-') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validates a CSS property name (`[a-z][a-z0-9-]*`, max 64 bytes).
+#[must_use]
+fn is_safe_css_property(prop: &str) -> bool {
+    if prop.is_empty() || prop.len() > 64 {
+        return false;
+    }
+    let bytes = prop.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0] == b'-') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Strictly validates a GTK CSS property value before interpolation into a stylesheet.
+///
+/// Rejects `{`, `}`, `;`, `/*`, `*/`, `\n`, `\r`, `\0`, `\`, `<`, `>`, unbalanced parens,
+/// `url(`, `@import`, `@define-color`, `@binding-set`, `expression(`, and disallowed schemes so
+/// untrusted VML/VSS can NEVER break out of `.fyre-n-<id> { ... }` or inject arbitrary GTK CSS rules.
+#[must_use]
+pub fn is_safe_css_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2_048 {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7F || matches!(b, b'{' | b'}' | b';' | b'\\' | b'<' | b'>' | b'`'))
+    {
+        return false;
+    }
+    if trimmed.contains("/*") || trimmed.contains("*/") || trimmed.contains("<!--") || trimmed.contains("-->") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const FORBIDDEN_SUBSTRINGS: [&str; 15] = [
+        "url(",
+        "url ",
+        "@import",
+        "@define-color",
+        "@binding-set",
+        "@media",
+        "@supports",
+        "@keyframes",
+        "@font-face",
+        "expression(",
+        "-gtk-icontheme(",
+        "image(",
+        "javascript:",
+        "vbscript:",
+        "data:",
+    ];
+    for bad in FORBIDDEN_SUBSTRINGS {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    // Enforce balanced parentheses & quotes so a value can never leave an open token
+    let mut paren_depth: i32 = 0;
+    let mut in_quote: Option<u8> = None;
+    for &b in trimmed.as_bytes() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' => paren_depth += 1,
+            b')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    paren_depth == 0 && in_quote.is_none()
+}
+
+/// Validates and safely formats a CSS `font-family` list (comma-separated family names).
+fn sanitize_font_family(raw: &str) -> Option<String> {
+    if !is_safe_css_value(raw) {
+        return None;
+    }
+    let mut cleaned = Vec::new();
+    for part in raw.split(',') {
+        let p = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if p.is_empty() || p.len() > 128 {
+            return None;
+        }
+        if !p
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        {
+            return None;
+        }
+        if matches!(
+            p.to_ascii_lowercase().as_str(),
+            "sans-serif" | "serif" | "monospace" | "system-ui" | "cursive" | "fantasy"
+        ) {
+            cleaned.push(p.to_ascii_lowercase());
+        } else if p.contains(' ') {
+            cleaned.push(format!("\"{p}\""));
+        } else {
+            cleaned.push(p.to_owned());
+        }
+    }
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.join(", "))
+    }
+}
+
 /// VSS §11 element context categories for typed modifier partitioning (`SPEC.md` §6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModifierContext {
@@ -40,16 +184,19 @@ impl ModifierContext {
     pub fn matches_tag(self, tag: &str) -> bool {
         match self {
             Self::Generic => true,
-            Self::Text => matches!(tag, "Text" | "Label" | "Heading" | "Badge" | "Link"),
+            Self::Text => matches!(tag, "Text" | "Label" | "Heading" | "Title" | "Badge" | "Link"),
             Self::Image => matches!(tag, "Image" | "AsyncImage"),
             Self::Shape => {
-                matches!(tag, "Rectangle" | "RoundedRectangle" | "Circle" | "Capsule" | "Canvas")
+                matches!(
+                    tag,
+                    "Rectangle" | "RoundedRectangle" | "Circle" | "Capsule" | "Canvas"
+                )
             }
         }
     }
 }
 
-/// Typed argument AST node parsed from a modifier call.
+/// Typed argument AST node parsed from a modifier call (strictly unidirectional — zero `$` bindings).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModifierArg {
     Number(f64),
@@ -58,13 +205,11 @@ pub enum ModifierArg {
     Color(String),
     Bool(bool),
     Ident(String),
-    /// Two-way `$binding` reference (`SPEC.md` §7.4).
-    Binding(String),
     /// Template `:slotName` reference (`SPEC.md` §5.4).
     Slot(String),
     /// Named argument (`key: value`).
     Named(String, Box<ModifierArg>),
-    /// Nested function call (e.g., `rgb(255, 0, 128)`, `attr(color, #fff)`).
+    /// Nested function call (e.g., `rgb(255, 0, 128)`, `attr(color, type(color), #fff)`).
     Call(String, Vec<ModifierArg>),
 }
 
@@ -82,9 +227,9 @@ impl ModifierArg {
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
-            Self::Ident(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" => Some(true),
-                "false" => Some(false),
+            Self::Ident(s) | Self::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
                 _ => None,
             },
             Self::Named(_, inner) => inner.as_bool(),
@@ -103,20 +248,49 @@ impl ModifierArg {
 
     #[must_use]
     pub fn to_css_value(&self) -> Option<String> {
-        match self {
-            Self::Number(n) if n.is_finite() => Some(format_css_num(*n)),
-            Self::Dimension(n, unit) if n.is_finite() => Some(format!("{}{unit}", format_css_num(*n))),
-            Self::String(s) => Some(s.clone()),
-            Self::Color(c) => Some(c.clone()),
-            Self::Ident(id) => Some(id.clone()),
-            Self::Bool(b) => Some(b.to_string()),
-            Self::Named(_, inner) => inner.to_css_value(),
-            Self::Call(name, args) => {
-                let parts: Option<Vec<String>> = args.iter().map(Self::to_css_value).collect();
-                Some(format!("{name}({})", parts?.join(", ")))
+        let candidate = match self {
+            Self::Number(n) if n.is_finite() => format_css_num(*n),
+            Self::Dimension(n, unit)
+                if n.is_finite() && ALLOWED_CSS_UNITS.contains(&unit.as_str()) =>
+            {
+                format!("{}{unit}", format_css_num(*n))
             }
-            Self::Binding(_) | Self::Slot(_) | Self::Number(_) | Self::Dimension(_, _) => None,
-        }
+            Self::String(s) => s.clone(),
+            Self::Color(c) => c.clone(),
+            Self::Ident(id) => id.clone(),
+            Self::Bool(b) => b.to_string(),
+            Self::Named(_, inner) => return inner.to_css_value(),
+            Self::Call(name, args) => {
+                // Only allow safe CSS color/gradient/calc functions
+                let lower = name.to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "rgb"
+                        | "rgba"
+                        | "hsl"
+                        | "hsla"
+                        | "alpha"
+                        | "mix"
+                        | "shade"
+                        | "lighter"
+                        | "darker"
+                        | "linear-gradient"
+                        | "radial-gradient"
+                        | "repeating-linear-gradient"
+                        | "repeating-radial-gradient"
+                        | "calc"
+                        | "min"
+                        | "max"
+                        | "clamp"
+                ) {
+                    return None;
+                }
+                let parts: Option<Vec<String>> = args.iter().map(Self::to_css_value).collect();
+                format!("{lower}({})", parts?.join(", "))
+            }
+            Self::Slot(_) | Self::Number(_) | Self::Dimension(_, _) => return None,
+        };
+        is_safe_css_value(&candidate).then_some(candidate)
     }
 }
 
@@ -135,6 +309,16 @@ pub struct ParsedModifierChain {
     pub bypassed_cache: bool,
 }
 
+/// One-way modal presentation spec attached via `sheet(bool[, :slot])` or
+/// `full_screen_cover(bool[, :slot])`. Closing the native modal emits an upward
+/// `FyreInputEvent::CustomEvent("dismiss")` without mutating DOM attributes locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModalModifierSpec {
+    pub full_screen: bool,
+    pub is_presented: bool,
+    pub slot: Option<String>,
+}
+
 /// Horizontal/vertical GTK widget alignment token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GtkAlignToken {
@@ -148,7 +332,12 @@ pub enum GtkAlignToken {
 impl GtkAlignToken {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        match raw
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "fill" => Some(Self::Fill),
             "start" | "leading" | "left" | "top" => Some(Self::Start),
             "end" | "trailing" | "right" | "bottom" => Some(Self::End),
@@ -183,7 +372,12 @@ pub enum GtkTextAlign {
 impl GtkTextAlign {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        match raw
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "left" | "start" | "leading" => Some(Self::Start),
             "center" | "middle" => Some(Self::Center),
             "right" | "end" | "trailing" => Some(Self::End),
@@ -246,37 +440,47 @@ pub struct ResolvedGtkStyle {
     pub shape_stroke: Option<(String, f64)>,
     pub image_resizable: bool,
     pub image_aspect_ratio: Option<String>,
-    /// Declarative event/binding hints.
+    /// Declarative upward event hints (`CustomEvent`).
     pub on_click_event: Option<String>,
     pub on_hover_event: Option<String>,
-    /// Active `$binding` references (`modifier_name -> (attr_name, optional_slot)`).
-    pub bindings: BTreeMap<String, (String, Option<String>)>,
+    /// One-way modal presentation (`sheet` / `full_screen_cover`); closing emits upward `"dismiss"`.
+    pub modal_presentation: Option<ModalModifierSpec>,
 }
 
 impl ResolvedGtkStyle {
-    /// Compiles scoped GTK 4 CSS rule for `.fyre-n-<node_id>` (empty string if no CSS declarations).
+    /// Compiles scoped GTK 4 CSS rule for `.fyre-n-<node_id>` (empty string if no safe declarations).
+    ///
+    /// Performs belt-and-suspenders validation on every property name and value so neither built-in
+    /// nor custom modifiers can ever inject arbitrary GTK CSS rules.
     #[must_use]
     pub fn compile_scoped_css(&self, node_id: FyreNodeId) -> String {
         let has_transform = self.transform_scale.is_some() || self.transform_rotate_deg.is_some();
-        if self.css_declarations.is_empty() && !has_transform {
-            return String::new();
-        }
-        let mut out = format!(".fyre-n-{} {{\n", node_id.0);
+        let mut decls = String::new();
         for (prop, val) in &self.css_declarations {
-            let _ = writeln!(out, "  {prop}: {val};");
+            if is_safe_css_property(prop) && is_safe_css_value(val) {
+                let _ = writeln!(decls, "  {prop}: {};", val.trim());
+            }
         }
         if has_transform {
             let mut parts = Vec::with_capacity(2);
-            if let Some(s) = self.transform_scale {
+            if let Some(s) = self.transform_scale
+                && s.is_finite()
+            {
                 parts.push(format!("scale({})", format_css_num(s)));
             }
-            if let Some(deg) = self.transform_rotate_deg {
+            if let Some(deg) = self.transform_rotate_deg
+                && deg.is_finite()
+            {
                 parts.push(format!("rotate({}deg)", format_css_num(deg)));
             }
-            let _ = writeln!(out, "  transform: {};", parts.join(" "));
+            if !parts.is_empty() {
+                let _ = writeln!(decls, "  transform: {};", parts.join(" "));
+            }
         }
-        out.push_str("}\n");
-        out
+        if decls.is_empty() {
+            return String::new();
+        }
+        format!(".fyre-n-{} {{\n{decls}}}\n", node_id.0)
     }
 }
 
@@ -363,10 +567,10 @@ impl GtkModifierEngine {
     ) {
         let key = name.into();
         if let Ok(mut guard) = self.custom_modifiers.write() {
-            guard
-                .entry(key)
-                .or_default()
-                .push(CustomModifierEntry { allowed_tags, handler });
+            guard.entry(key).or_default().push(CustomModifierEntry {
+                allowed_tags,
+                handler,
+            });
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
@@ -374,7 +578,11 @@ impl GtkModifierEngine {
     /// Returns all supported modifier names (built-ins + custom registered modifiers).
     #[must_use]
     pub fn all_modifier_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = BUILTIN_MODIFIER_NAMES.iter().copied().map(str::to_owned).collect();
+        let mut names: Vec<String> = BUILTIN_MODIFIER_NAMES
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect();
         if let Ok(guard) = self.custom_modifiers.read() {
             for k in guard.keys() {
                 if !names.iter().any(|n| n == k) {
@@ -403,7 +611,7 @@ impl GtkModifierEngine {
             };
         }
 
-        // Statements containing dynamic `attr(...)` bypass the static LRU cache (`SPEC.md` §6.2 & §7.4).
+        // Statements containing dynamic one-way `attr(...)` bypass the static LRU cache (`SPEC.md` §6.2).
         let has_dynamic_attr = raw.contains("attr(");
         let gen_id = self.generation();
         if !has_dynamic_attr {
@@ -437,7 +645,8 @@ impl GtkModifierEngine {
 
     /// Evaluates a node's resolved VSS statements + optional inline `style="..."` into a
     /// [`ResolvedGtkStyle`], enforcing VSS §11 context partitioning (`FYRE-MOD-003`), LIFO custom
-    /// modifiers, native `attr()` same-node resolution, and `FYRE-MOD-001..004` diagnostics.
+    /// modifiers, one-way `attr(name [type(<type>)][, fallback])` resolution, strict CSS injection
+    /// validation, and `FYRE-MOD-001..004` diagnostics.
     #[must_use]
     pub fn resolve_node_style(
         &self,
@@ -450,7 +659,6 @@ impl GtkModifierEngine {
         let mut style = ResolvedGtkStyle::default();
         let mut diags = Vec::new();
 
-        // Collect parsed statements: separate VSS statements allow VSS §11 cross-statement partitioning.
         let mut context_bucket: Vec<ModifierCall> = Vec::new();
         let mut generic_bucket: Vec<ModifierCall> = Vec::new();
         let mut total_mods = 0usize;
@@ -485,7 +693,7 @@ impl GtkModifierEngine {
                 }
                 *total_mods += 1;
 
-                // Resolve native `attr(...)` args strictly from same-node attributes (`SPEC.md` §7.4).
+                // Resolve one-way `attr(name [type(<type>)][, fallback])` strictly from same-node attributes.
                 for arg in &mut call.args {
                     resolve_native_attr_arg(arg, attributes, node_id, diags);
                 }
@@ -506,7 +714,6 @@ impl GtkModifierEngine {
                         continue;
                     }
                     if seen_generic_in_stmt {
-                        // Intra-statement barrier violation (`SPEC.md` §6.3 -> FYRE-MOD-003)
                         diags.push(
                             FyreDiagnostic::warning(
                                 diag_codes::MOD_CONTEXT_MISMATCH,
@@ -527,7 +734,9 @@ impl GtkModifierEngine {
 
             if allow_cross_partition
                 && !stmt_calls.is_empty()
-                && stmt_calls.iter().all(|(c, _)| *c != ModifierContext::Generic)
+                && stmt_calls
+                    .iter()
+                    .all(|(c, _)| *c != ModifierContext::Generic)
             {
                 for (_, call) in stmt_calls {
                     context_bucket.push(call);
@@ -669,7 +878,10 @@ impl GtkModifierEngine {
         let mut dummy = ResolvedGtkStyle::default();
         for call in &parsed.calls {
             if let Some(entries) = custom_snapshot.get(&call.name)
-                && entries.iter().rev().any(|e| (e.handler)(call, &mut dummy).is_ok())
+                && entries
+                    .iter()
+                    .rev()
+                    .any(|e| (e.handler)(call, &mut dummy).is_ok())
             {
                 continue;
             }
@@ -681,15 +893,55 @@ impl GtkModifierEngine {
     }
 }
 
-/// All built-in GTK 4 + Libadwaita modifier names.
+/// All built-in GTK 4 + Libadwaita modifier names (100% implemented and rendered in `reconciler.rs`).
 pub const BUILTIN_MODIFIER_NAMES: &[&str] = &[
-    "css_class", "background", "color", "foreground_color", "padding", "margin", "spacing",
-    "border_radius", "border", "shadow", "font_size", "font_weight", "font_family", "font_style",
-    "line_height", "letter_spacing", "text_align", "text_decoration", "width", "height",
-    "min_width", "min_height", "max_width", "max_height", "hexpand", "vexpand", "halign",
-    "valign", "opacity", "tooltip", "sensitive", "visible", "cursor", "transition", "scale",
-    "rotate", "fill", "stroke", "resizable", "aspect_ratio", "bold", "italic", "underline",
-    "on_click", "on_hover", "sheet", "full_screen_cover",
+    "css_class",
+    "background",
+    "color",
+    "foreground_color",
+    "padding",
+    "margin",
+    "spacing",
+    "border_radius",
+    "border",
+    "shadow",
+    "font_size",
+    "font_weight",
+    "font_family",
+    "font_style",
+    "line_height",
+    "letter_spacing",
+    "text_align",
+    "text_decoration",
+    "width",
+    "height",
+    "min_width",
+    "min_height",
+    "max_width",
+    "max_height",
+    "hexpand",
+    "vexpand",
+    "halign",
+    "valign",
+    "opacity",
+    "tooltip",
+    "sensitive",
+    "visible",
+    "cursor",
+    "transition",
+    "scale",
+    "rotate",
+    "fill",
+    "stroke",
+    "resizable",
+    "aspect_ratio",
+    "bold",
+    "italic",
+    "underline",
+    "on_click",
+    "on_hover",
+    "sheet",
+    "full_screen_cover",
 ];
 
 #[must_use]
@@ -720,13 +972,22 @@ fn apply_builtin_modifier(
     match call.name.as_str() {
         "css_class" => {
             if args.is_empty() {
-                return Err(BuiltinModError::InvalidArgs("expected at least 1 class name".into()));
+                return Err(BuiltinModError::InvalidArgs(
+                    "expected at least 1 class name".into(),
+                ));
             }
             for arg in args {
                 let Some(cls) = arg.as_str().filter(|s| !s.trim().is_empty()) else {
-                    return Err(BuiltinModError::InvalidArgs("expected class name string".into()));
+                    return Err(BuiltinModError::InvalidArgs(
+                        "expected class name string".into(),
+                    ));
                 };
                 for token in cls.split_whitespace() {
+                    if !is_safe_css_class(token) {
+                        return Err(BuiltinModError::InvalidArgs(format!(
+                            "invalid or unsafe CSS class '{token}'"
+                        )));
+                    }
                     if !style.css_classes.iter().any(|c| c == token) {
                         style.css_classes.push(token.to_owned());
                     }
@@ -781,20 +1042,28 @@ fn apply_builtin_modifier(
                 let color = args[1]
                     .to_css_value()
                     .ok_or_else(|| BuiltinModError::InvalidArgs("invalid border color".into()))?;
-                style.css_declarations.insert("border".into(), format!("{w} solid {color}"));
+                style
+                    .css_declarations
+                    .insert("border".into(), format!("{w} solid {color}"));
                 Ok(())
             } else if args.len() == 3 {
                 let w = arg_to_px(&args[0])?;
                 let kind = args[1]
                     .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| ALLOWED_BORDER_STYLES.contains(&s.as_str()))
                     .ok_or_else(|| BuiltinModError::InvalidArgs("invalid border style".into()))?;
                 let color = args[2]
                     .to_css_value()
                     .ok_or_else(|| BuiltinModError::InvalidArgs("invalid border color".into()))?;
-                style.css_declarations.insert("border".into(), format!("{w} {kind} {color}"));
+                style
+                    .css_declarations
+                    .insert("border".into(), format!("{w} {kind} {color}"));
                 Ok(())
             } else {
-                Err(BuiltinModError::InvalidArgs("expected 1..=3 border arguments".into()))
+                Err(BuiltinModError::InvalidArgs(
+                    "expected 1..=3 border arguments".into(),
+                ))
             }
         }
         "shadow" => {
@@ -806,16 +1075,21 @@ fn apply_builtin_modifier(
                 let x = arg_to_px(&args[0])?;
                 let y = arg_to_px(&args[1])?;
                 let blur = arg_to_px(&args[2])?;
-                let color = args
-                    .get(3)
-                    .and_then(ModifierArg::to_css_value)
-                    .unwrap_or_else(|| "rgba(0, 0, 0, 0.25)".into());
+                let color = if let Some(c_arg) = args.get(3) {
+                    c_arg.to_css_value().ok_or_else(|| {
+                        BuiltinModError::InvalidArgs("invalid or unsafe shadow color".into())
+                    })?
+                } else {
+                    "rgba(0, 0, 0, 0.25)".into()
+                };
                 style
                     .css_declarations
                     .insert("box-shadow".into(), format!("{x} {y} {blur} {color}"));
                 Ok(())
             } else {
-                Err(BuiltinModError::InvalidArgs("expected shadow(css) or shadow(x, y, blur[, color])".into()))
+                Err(BuiltinModError::InvalidArgs(
+                    "expected shadow(css) or shadow(x, y, blur[, color])".into(),
+                ))
             }
         }
         "font_size" => {
@@ -825,16 +1099,34 @@ fn apply_builtin_modifier(
         }
         "font_weight" => {
             let w = single_css_arg(args, "font weight")?;
+            let valid = w.parse::<u16>().is_ok_and(|n| (100..=900).contains(&n))
+                || matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "normal" | "bold" | "bolder" | "lighter"
+                );
+            if !valid {
+                return Err(BuiltinModError::InvalidArgs(format!(
+                    "invalid font_weight '{w}'"
+                )));
+            }
             style.css_declarations.insert("font-weight".into(), w);
             Ok(())
         }
         "font_family" => {
-            let fam = single_css_arg(args, "font family")?;
-            style.css_declarations.insert("font-family".into(), fam);
+            let raw = single_css_arg(args, "font family")?;
+            let safe = sanitize_font_family(&raw).ok_or_else(|| {
+                BuiltinModError::InvalidArgs(format!("invalid or unsafe font_family '{raw}'"))
+            })?;
+            style.css_declarations.insert("font-family".into(), safe);
             Ok(())
         }
         "font_style" => {
-            let st = single_css_arg(args, "font style")?;
+            let st = single_css_arg(args, "font style")?.to_ascii_lowercase();
+            if !matches!(st.as_str(), "normal" | "italic" | "oblique") {
+                return Err(BuiltinModError::InvalidArgs(format!(
+                    "invalid font_style '{st}'"
+                )));
+            }
             style.css_declarations.insert("font-style".into(), st);
             Ok(())
         }
@@ -850,35 +1142,52 @@ fn apply_builtin_modifier(
         }
         "text_align" => {
             let align = single_str_arg(args)?;
-            let parsed = GtkTextAlign::parse(align)
-                .ok_or_else(|| BuiltinModError::InvalidArgs(format!("unknown text_align '{align}'")))?;
+            let parsed = GtkTextAlign::parse(align).ok_or_else(|| {
+                BuiltinModError::InvalidArgs(format!("unknown text_align '{align}'"))
+            })?;
             style.text_align = Some(parsed);
             Ok(())
         }
         "text_decoration" => {
-            let dec = single_css_arg(args, "text decoration")?;
-            style.css_declarations.insert("text-decoration".into(), dec);
+            let dec = single_css_arg(args, "text decoration")?.to_ascii_lowercase();
+            if !matches!(
+                dec.as_str(),
+                "none" | "underline" | "line-through" | "overline"
+            ) {
+                return Err(BuiltinModError::InvalidArgs(format!(
+                    "invalid text_decoration '{dec}'"
+                )));
+            }
+            style
+                .css_declarations
+                .insert("text-decoration".into(), dec);
             Ok(())
         }
         "bold" => {
             let on = args.first().and_then(ModifierArg::as_bool).unwrap_or(true);
-            style
-                .css_declarations
-                .insert("font-weight".into(), if on { "700".into() } else { "400".into() });
+            style.css_declarations.insert(
+                "font-weight".into(),
+                if on { "700".into() } else { "400".into() },
+            );
             Ok(())
         }
         "italic" => {
             let on = args.first().and_then(ModifierArg::as_bool).unwrap_or(true);
-            style
-                .css_declarations
-                .insert("font-style".into(), if on { "italic".into() } else { "normal".into() });
+            style.css_declarations.insert(
+                "font-style".into(),
+                if on { "italic".into() } else { "normal".into() },
+            );
             Ok(())
         }
         "underline" => {
             let on = args.first().and_then(ModifierArg::as_bool).unwrap_or(true);
             style.css_declarations.insert(
                 "text-decoration".into(),
-                if on { "underline".into() } else { "none".into() },
+                if on {
+                    "underline".into()
+                } else {
+                    "none".into()
+                },
             );
             Ok(())
         }
@@ -924,22 +1233,26 @@ fn apply_builtin_modifier(
         }
         "halign" => {
             let raw = single_str_arg(args)?;
-            let tok = GtkAlignToken::parse(raw)
-                .ok_or_else(|| BuiltinModError::InvalidArgs(format!("unknown alignment '{raw}'")))?;
+            let tok = GtkAlignToken::parse(raw).ok_or_else(|| {
+                BuiltinModError::InvalidArgs(format!("unknown alignment '{raw}'"))
+            })?;
             style.halign = Some(tok);
             Ok(())
         }
         "valign" => {
             let raw = single_str_arg(args)?;
-            let tok = GtkAlignToken::parse(raw)
-                .ok_or_else(|| BuiltinModError::InvalidArgs(format!("unknown alignment '{raw}'")))?;
+            let tok = GtkAlignToken::parse(raw).ok_or_else(|| {
+                BuiltinModError::InvalidArgs(format!("unknown alignment '{raw}'"))
+            })?;
             style.valign = Some(tok);
             Ok(())
         }
         "opacity" => {
             let n = single_finite_f64(args)?;
             if !(0.0..=1.0).contains(&n) {
-                return Err(BuiltinModError::InvalidArgs("opacity must be in 0.0..=1.0".into()));
+                return Err(BuiltinModError::InvalidArgs(
+                    "opacity must be in 0.0..=1.0".into(),
+                ));
             }
             style.opacity = Some(n);
             Ok(())
@@ -961,6 +1274,11 @@ fn apply_builtin_modifier(
         }
         "cursor" => {
             let s = single_str_arg(args)?;
+            if !is_safe_css_class(s) {
+                return Err(BuiltinModError::InvalidArgs(format!(
+                    "invalid cursor name '{s}'"
+                )));
+            }
             style.cursor = Some(s.to_owned());
             Ok(())
         }
@@ -988,10 +1306,12 @@ fn apply_builtin_modifier(
             let color = args
                 .first()
                 .and_then(ModifierArg::to_css_value)
-                .ok_or_else(|| BuiltinModError::InvalidArgs("expected stroke color".into()))?;
+                .ok_or_else(|| BuiltinModError::InvalidArgs("expected safe stroke color".into()))?;
             let width = args.get(1).and_then(ModifierArg::as_number).unwrap_or(1.0);
             if !width.is_finite() || width < 0.0 {
-                return Err(BuiltinModError::InvalidArgs("stroke width must be non-negative".into()));
+                return Err(BuiltinModError::InvalidArgs(
+                    "stroke width must be non-negative".into(),
+                ));
             }
             style.shape_stroke = Some((color, width));
             Ok(())
@@ -1016,31 +1336,49 @@ fn apply_builtin_modifier(
             Ok(())
         }
         "sheet" | "full_screen_cover" => {
-            let mut binding = None;
-            let mut slot = None;
+            let mut is_presented: Option<bool> = None;
+            let mut slot: Option<String> = None;
             for arg in args {
                 match arg {
-                    ModifierArg::Binding(b) => binding = Some(b.clone()),
+                    ModifierArg::Bool(b) => is_presented = Some(*b),
                     ModifierArg::Slot(s) => slot = Some(s.clone()),
-                    ModifierArg::Named(_, inner) => match inner.as_ref() {
-                        ModifierArg::Binding(b) => binding = Some(b.clone()),
-                        ModifierArg::Slot(s) => slot = Some(s.clone()),
-                        _ => {}
-                    },
-                    _ => {}
+                    ModifierArg::Named(k, inner) => {
+                        if let ModifierArg::Slot(s) = inner.as_ref() {
+                            slot = Some(s.clone());
+                        } else if matches!(
+                            k.as_str(),
+                            "isPresented" | "is_presented" | "presented" | "open"
+                        ) {
+                            is_presented = inner.as_bool();
+                        } else if let Some(b) = inner.as_bool() {
+                            is_presented = Some(b);
+                        }
+                    }
+                    other => {
+                        if let Some(b) = other.as_bool() {
+                            is_presented = Some(b);
+                        }
+                    }
                 }
             }
-            if let Some(b) = binding {
-                style.bindings.insert(call.name.clone(), (b, slot));
-                Ok(())
-            } else {
-                Err(BuiltinModError::InvalidArgs("expected $binding argument".into()))
-            }
+            let Some(presented) = is_presented else {
+                return Err(BuiltinModError::InvalidArgs(
+                    "expected one-way boolean argument (e.g. sheet(attr(is-presented, type(boolean), false), :content))".into(),
+                ));
+            };
+            style.modal_presentation = Some(ModalModifierSpec {
+                full_screen: call.name == "full_screen_cover",
+                is_presented: presented,
+                slot,
+            });
+            Ok(())
         }
         _ => Err(BuiltinModError::Unknown),
     }
 }
 
+/// Resolves one-way `attr(name [type(<type>)][, fallback])` strictly from the current node's
+/// attributes (`SPEC.md` §11.1 — never writes back or crosses node boundaries).
 fn resolve_native_attr_arg(
     arg: &mut ModifierArg,
     attributes: &BTreeMap<String, String>,
@@ -1063,16 +1401,31 @@ fn resolve_native_attr_arg(
                 );
                 return;
             };
-            if let Some(val) = attributes.get(attr_name) {
-                if let Ok(num) = val.trim().parse::<f64>()
-                    && num.is_finite()
+
+            // Detect optional `type(<type>)` specification in sub_args[1]
+            let mut explicit_type: Option<String> = None;
+            let mut fallback: Option<&ModifierArg> = None;
+            if let Some(second) = sub_args.get(1) {
+                if let ModifierArg::Call(fn_name, type_args) = second
+                    && fn_name == "type"
+                    && let Some(t) = type_args.first().and_then(ModifierArg::as_str)
                 {
-                    *arg = ModifierArg::Number(num);
+                    explicit_type = Some(t.trim().to_ascii_lowercase());
+                    fallback = sub_args.get(2);
                 } else {
-                    *arg = ModifierArg::String(val.clone());
+                    fallback = Some(second);
                 }
-            } else if let Some(fallback) = sub_args.get(1) {
-                *arg = fallback.clone();
+            }
+
+            if let Some(val) = attributes.get(attr_name) {
+                let converted = convert_attr_value(val, explicit_type.as_deref());
+                if let Some(resolved) = converted {
+                    *arg = resolved;
+                    return;
+                }
+            }
+            if let Some(fb) = fallback {
+                *arg = fb.clone();
             } else {
                 *arg = ModifierArg::String(String::new());
             }
@@ -1084,18 +1437,80 @@ fn resolve_native_attr_arg(
     }
 }
 
+fn convert_attr_value(raw: &str, expected_type: Option<&str>) -> Option<ModifierArg> {
+    let trimmed = raw.trim();
+    match expected_type {
+        Some("number") => {
+            let n = trimmed.parse::<f64>().ok()?;
+            n.is_finite().then_some(ModifierArg::Number(n))
+        }
+        Some("boolean" | "bool") => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "1" | "" => Some(ModifierArg::Bool(true)),
+            "false" | "0" => Some(ModifierArg::Bool(false)),
+            _ => None,
+        },
+        Some("length" | "px") => {
+            if let Ok(n) = trimmed.parse::<f64>()
+                && n.is_finite()
+            {
+                return Some(ModifierArg::Dimension(n, "px".to_owned()));
+            }
+            for unit in ["px", "pt", "em", "rem", "%", "vw", "vh"] {
+                if let Some(num_s) = trimmed.strip_suffix(unit)
+                    && let Ok(n) = num_s.trim().parse::<f64>()
+                    && n.is_finite()
+                {
+                    return Some(ModifierArg::Dimension(n, unit.to_owned()));
+                }
+            }
+            None
+        }
+        Some("percentage") => {
+            let num_s = trimmed.strip_suffix('%').unwrap_or(trimmed);
+            let n = num_s.trim().parse::<f64>().ok()?;
+            n.is_finite()
+                .then_some(ModifierArg::Dimension(n, "%".to_owned()))
+        }
+        Some("color") => is_safe_css_value(trimmed).then(|| ModifierArg::Color(trimmed.to_owned())),
+        Some("string") => Some(ModifierArg::String(raw.to_owned())),
+        _ => {
+            if let Ok(num) = trimmed.parse::<f64>()
+                && num.is_finite()
+            {
+                Some(ModifierArg::Number(num))
+            } else if trimmed.eq_ignore_ascii_case("true") {
+                Some(ModifierArg::Bool(true))
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Some(ModifierArg::Bool(false))
+            } else {
+                Some(ModifierArg::String(raw.to_owned()))
+            }
+        }
+    }
+}
+
 fn single_css_arg(args: &[ModifierArg], what: &str) -> Result<String, BuiltinModError> {
     if args.len() != 1 {
-        return Err(BuiltinModError::InvalidArgs(format!("expected 1 {what} argument")));
+        return Err(BuiltinModError::InvalidArgs(format!(
+            "expected 1 {what} argument"
+        )));
     }
-    args[0]
+    let val = args[0]
         .to_css_value()
-        .ok_or_else(|| BuiltinModError::InvalidArgs(format!("invalid {what} value")))
+        .ok_or_else(|| BuiltinModError::InvalidArgs(format!("invalid or unsafe {what} value")))?;
+    if !is_safe_css_value(&val) {
+        return Err(BuiltinModError::InvalidArgs(format!(
+            "rejected unsafe CSS value in {what}"
+        )));
+    }
+    Ok(val)
 }
 
 fn single_str_arg(args: &[ModifierArg]) -> Result<&str, BuiltinModError> {
     if args.len() != 1 {
-        return Err(BuiltinModError::InvalidArgs("expected 1 string argument".into()));
+        return Err(BuiltinModError::InvalidArgs(
+            "expected 1 string argument".into(),
+        ));
     }
     args[0]
         .as_str()
@@ -1104,7 +1519,9 @@ fn single_str_arg(args: &[ModifierArg]) -> Result<&str, BuiltinModError> {
 
 fn single_bool_arg(args: &[ModifierArg]) -> Result<bool, BuiltinModError> {
     if args.len() != 1 {
-        return Err(BuiltinModError::InvalidArgs("expected 1 boolean argument".into()));
+        return Err(BuiltinModError::InvalidArgs(
+            "expected 1 boolean argument".into(),
+        ));
     }
     args[0]
         .as_bool()
@@ -1113,7 +1530,9 @@ fn single_bool_arg(args: &[ModifierArg]) -> Result<bool, BuiltinModError> {
 
 fn single_finite_f64(args: &[ModifierArg]) -> Result<f64, BuiltinModError> {
     if args.len() != 1 {
-        return Err(BuiltinModError::InvalidArgs("expected 1 numeric argument".into()));
+        return Err(BuiltinModError::InvalidArgs(
+            "expected 1 numeric argument".into(),
+        ));
     }
     args[0]
         .as_number()
@@ -1124,7 +1543,9 @@ fn single_finite_f64(args: &[ModifierArg]) -> Result<f64, BuiltinModError> {
 fn single_non_neg_i32(args: &[ModifierArg]) -> Result<i32, BuiltinModError> {
     let n = single_finite_f64(args)?;
     if n < 0.0 || n > f64::from(i32::MAX) {
-        return Err(BuiltinModError::InvalidArgs("expected non-negative extent".into()));
+        return Err(BuiltinModError::InvalidArgs(
+            "expected non-negative extent".into(),
+        ));
     }
     #[allow(clippy::cast_possible_truncation)]
     Ok(n.round() as i32)
@@ -1135,24 +1556,32 @@ fn arg_to_px(arg: &ModifierArg) -> Result<String, BuiltinModError> {
         ModifierArg::Number(n) if n.is_finite() && *n >= 0.0 => {
             Ok(format!("{}px", format_css_num(*n)))
         }
-        ModifierArg::Dimension(n, unit) if n.is_finite() && *n >= 0.0 => {
+        ModifierArg::Dimension(n, unit)
+            if n.is_finite() && *n >= 0.0 && ALLOWED_CSS_UNITS.contains(&unit.as_str()) =>
+        {
             Ok(format!("{}{unit}", format_css_num(*n)))
         }
         ModifierArg::Named(_, inner) => arg_to_px(inner),
-        _ => Err(BuiltinModError::InvalidArgs("expected non-negative length".into())),
+        _ => Err(BuiltinModError::InvalidArgs(
+            "expected non-negative length".into(),
+        )),
     }
 }
 
 fn single_non_neg_px(args: &[ModifierArg]) -> Result<String, BuiltinModError> {
     if args.len() != 1 {
-        return Err(BuiltinModError::InvalidArgs("expected 1 length argument".into()));
+        return Err(BuiltinModError::InvalidArgs(
+            "expected 1 length argument".into(),
+        ));
     }
     arg_to_px(&args[0])
 }
 
 fn format_box_edges(args: &[ModifierArg]) -> Result<String, BuiltinModError> {
     if args.is_empty() || args.len() > 4 {
-        return Err(BuiltinModError::InvalidArgs("expected 1..=4 padding arguments".into()));
+        return Err(BuiltinModError::InvalidArgs(
+            "expected 1..=4 padding arguments".into(),
+        ));
     }
     let parts: Result<Vec<String>, _> = args.iter().map(arg_to_px).collect();
     Ok(parts?.join(" "))
@@ -1166,7 +1595,9 @@ fn parse_four_edges_i32(args: &[ModifierArg]) -> Result<(i32, i32, i32, i32), Bu
                 .as_number()
                 .ok_or_else(|| BuiltinModError::InvalidArgs("expected numeric margin".into()))?;
             if n < 0.0 || n > f64::from(i32::MAX) {
-                return Err(BuiltinModError::InvalidArgs("margin must be non-negative".into()));
+                return Err(BuiltinModError::InvalidArgs(
+                    "margin must be non-negative".into(),
+                ));
             }
             #[allow(clippy::cast_possible_truncation)]
             Ok(n.round() as i32)
@@ -1178,7 +1609,9 @@ fn parse_four_edges_i32(args: &[ModifierArg]) -> Result<(i32, i32, i32, i32), Bu
         [v, h] => Ok((*v, *h, *v, *h)),
         [t, h, b] => Ok((*t, *h, *b, *h)),
         [t, r, b, l] => Ok((*t, *r, *b, *l)),
-        _ => Err(BuiltinModError::InvalidArgs("expected 1..=4 margin arguments".into())),
+        _ => Err(BuiltinModError::InvalidArgs(
+            "expected 1..=4 margin arguments".into(),
+        )),
     }
 }
 
@@ -1188,48 +1621,47 @@ fn format_css_num(n: f64) -> String {
         let i = n.round() as i64;
         i.to_string()
     } else {
-        format!("{n:.3}").trim_end_matches('0').trim_end_matches('.').to_owned()
+        format!("{n:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
     }
 }
 
 // ============================================================================
-// Zero-Dependency Lexer & Recursive-Bounded Parser
+// Zero-Dependency UTF-8-Safe Lexer & Recursive-Bounded Parser
 // ============================================================================
 
 fn split_top_level_statements(input: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let bytes = input.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
+    let mut quote: Option<char> = None;
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    let mut chars = input.char_indices();
+    while let Some((i, ch)) = chars.next() {
         if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if ch == '\\' {
+                let _ = chars.next();
                 continue;
             }
-            if b == q {
+            if ch == q {
                 quote = None;
             }
-            i += 1;
             continue;
         }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b';' | b'\n' if depth == 0 => {
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ';' | '\n' if depth == 0 => {
                 let seg = input[start..i].trim();
                 if !seg.is_empty() {
                     out.push(seg);
                 }
-                start = i + 1;
+                start = i + ch.len_utf8();
             }
             _ => {}
         }
-        i += 1;
     }
     let tail = input[start..].trim();
     if !tail.is_empty() {
@@ -1260,7 +1692,11 @@ pub fn parse_modifier_chain_uncached(input: &str) -> ParsedModifierChain {
         issues: Vec::new(),
     };
     let calls = parser.parse_chain();
-    ParsedModifierChain { calls, issues: parser.issues, bypassed_cache: false }
+    ParsedModifierChain {
+        calls,
+        issues: parser.issues,
+        bypassed_cache: false,
+    }
 }
 
 struct ModParser<'a> {
@@ -1274,17 +1710,31 @@ struct ModParser<'a> {
 impl<'a> ModParser<'a> {
     fn push_issue(&mut self, msg: impl Into<String>) {
         if self.issues.len() < MAX_PARSE_ISSUES {
-            self.issues.push(FyreDiagnostic::warning(diag_codes::MOD_LIMIT_EXCEEDED, msg));
+            self.issues
+                .push(FyreDiagnostic::warning(diag_codes::MOD_LIMIT_EXCEEDED, msg));
         }
     }
 
     fn count_ast(&mut self) -> bool {
         self.ast_nodes += 1;
         if self.ast_nodes > MAX_AST_NODES {
-            self.push_issue(format!("Modifier AST node budget ({MAX_AST_NODES}) exceeded."));
+            self.push_issue(format!(
+                "Modifier AST node budget ({MAX_AST_NODES}) exceeded."
+            ));
             false
         } else {
             true
+        }
+    }
+
+    /// Advances `self.pos` by one full UTF-8 scalar value, preserving char-boundary invariants.
+    fn advance_char(&mut self) {
+        if self.pos < self.src.len() {
+            if let Some(ch) = self.src[self.pos..].chars().next() {
+                self.pos += ch.len_utf8();
+            } else {
+                self.pos = self.src.len();
+            }
         }
     }
 
@@ -1297,7 +1747,8 @@ impl<'a> ModParser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
         {
             self.pos += 1;
         }
@@ -1329,8 +1780,11 @@ impl<'a> ModParser<'a> {
                 break;
             }
             let Some(ident) = self.read_ident() else {
-                self.push_issue(format!("Unexpected token at byte {} in modifier chain.", self.pos));
-                self.pos += 1;
+                self.push_issue(format!(
+                    "Unexpected token at byte {} in modifier chain.",
+                    self.pos
+                ));
+                self.advance_char();
                 continue;
             };
             if DISALLOWED_HOST_KEYWORDS.contains(&ident.as_str()) {
@@ -1346,7 +1800,7 @@ impl<'a> ModParser<'a> {
             let mut args = Vec::new();
             if self.peek() == Some(b'(') {
                 self.pos += 1;
-                if !self.parse_arg_list(&mut args, 1) {
+                if !self.parse_arg_list(&mut args, 1, ident == "attr") {
                     break;
                 }
             }
@@ -1360,9 +1814,16 @@ impl<'a> ModParser<'a> {
         calls
     }
 
-    fn parse_arg_list(&mut self, out: &mut Vec<ModifierArg>, depth: usize) -> bool {
+    fn parse_arg_list(
+        &mut self,
+        out: &mut Vec<ModifierArg>,
+        depth: usize,
+        allow_space_type: bool,
+    ) -> bool {
         if depth > MAX_EXPR_DEPTH {
-            self.push_issue(format!("Modifier nesting depth cap ({MAX_EXPR_DEPTH}) exceeded."));
+            self.push_issue(format!(
+                "Modifier nesting depth cap ({MAX_EXPR_DEPTH}) exceeded."
+            ));
             return false;
         }
         loop {
@@ -1383,6 +1844,15 @@ impl<'a> ModParser<'a> {
             };
             out.push(arg);
             self.skip_ws();
+            // Support CSS Values Level 5 `attr(name type(<type>), fallback)` space-separated type()
+            if allow_space_type
+                && out.len() == 1
+                && self.src[self.pos..].starts_with("type(")
+                && let Some(type_arg) = self.parse_arg(depth)
+            {
+                out.push(type_arg);
+                self.skip_ws();
+            }
             match self.peek() {
                 Some(b',') => {
                     self.pos += 1;
@@ -1401,7 +1871,9 @@ impl<'a> ModParser<'a> {
 
     fn parse_arg(&mut self, depth: usize) -> Option<ModifierArg> {
         if depth > MAX_EXPR_DEPTH {
-            self.push_issue(format!("Modifier nesting depth cap ({MAX_EXPR_DEPTH}) exceeded."));
+            self.push_issue(format!(
+                "Modifier nesting depth cap ({MAX_EXPR_DEPTH}) exceeded."
+            ));
             return None;
         }
         if !self.count_ast() {
@@ -1413,9 +1885,13 @@ impl<'a> ModParser<'a> {
             b'"' | b'\'' => self.parse_quoted_string().map(ModifierArg::String),
             b'#' => self.parse_hex_color().map(ModifierArg::Color),
             b'$' => {
+                // Unconditionally reject two-way `$` bindings (`SPEC.md` §11.1 -> FYRE-MOD-004)
                 self.pos += 1;
-                let ident = self.read_ident()?;
-                Some(ModifierArg::Binding(ident))
+                let _ = self.read_ident();
+                self.push_issue(
+                    "Two-way '$' bindings are forbidden under Fyre unidirectional data flow (SPEC.md §11.1); use one-way attr() reads and upward events.",
+                );
+                None
             }
             b':' => {
                 self.pos += 1;
@@ -1447,7 +1923,9 @@ impl<'a> ModParser<'a> {
             _ => {
                 let ident = self.read_ident()?;
                 if DISALLOWED_HOST_KEYWORDS.contains(&ident.as_str()) {
-                    self.push_issue(format!("Disallowed host keyword '{ident}' in modifier argument."));
+                    self.push_issue(format!(
+                        "Disallowed host keyword '{ident}' in modifier argument."
+                    ));
                     return None;
                 }
                 self.skip_ws();
@@ -1459,7 +1937,7 @@ impl<'a> ModParser<'a> {
                 if self.peek() == Some(b'(') {
                     self.pos += 1;
                     let mut nested = Vec::new();
-                    if !self.parse_arg_list(&mut nested, depth + 1) {
+                    if !self.parse_arg_list(&mut nested, depth + 1, ident == "attr") {
                         return None;
                     }
                     return Some(ModifierArg::Call(ident, nested));
@@ -1474,30 +1952,30 @@ impl<'a> ModParser<'a> {
     }
 
     fn parse_quoted_string(&mut self) -> Option<String> {
-        let q = self.peek()?;
+        let q = self.peek()? as char;
         self.pos += 1;
         let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'\\' && self.pos + 1 < self.bytes.len() {
+        while self.pos < self.src.len() {
+            let ch = self.src[self.pos..].chars().next()?;
+            if ch == '\\' {
                 self.pos += 1;
-                let esc = self.bytes[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'n' => out.push('\n'),
-                    b't' => out.push('\t'),
-                    b'r' => out.push('\r'),
-                    other => out.push(other as char),
+                if self.pos < self.src.len() {
+                    let esc = self.src[self.pos..].chars().next()?;
+                    self.pos += esc.len_utf8();
+                    match esc {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        other => out.push(other),
+                    }
                 }
                 continue;
             }
-            if b == q {
-                self.pos += 1;
+            self.pos += ch.len_utf8();
+            if ch == q {
                 return Some(out);
             }
-            let ch = self.src[self.pos..].chars().next()?;
             out.push(ch);
-            self.pos += ch.len_utf8();
         }
         self.push_issue("Unterminated quoted string in modifier expression.");
         None
@@ -1530,7 +2008,10 @@ impl<'a> ModParser<'a> {
             self.pos += 1;
         }
         if self.peek() == Some(b'.')
-            && self.bytes.get(self.pos + 1).is_some_and(|b| b.is_ascii_digit())
+            && self
+                .bytes
+                .get(self.pos + 1)
+                .is_some_and(|b| b.is_ascii_digit())
         {
             self.pos += 1;
             while self.peek().is_some_and(|b| b.is_ascii_digit()) {
@@ -1548,14 +2029,20 @@ impl<'a> ModParser<'a> {
             return None;
         };
         let unit_start = self.pos;
-        while self.peek().is_some_and(|b| b.is_ascii_alphabetic() || b == b'%') {
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'%')
+        {
             self.pos += 1;
         }
         let unit = &self.src[unit_start..self.pos];
         if unit.is_empty() {
             Some(ModifierArg::Number(num))
-        } else {
+        } else if ALLOWED_CSS_UNITS.contains(&unit) {
             Some(ModifierArg::Dimension(num, unit.to_owned()))
+        } else {
+            self.push_issue(format!("Unsupported CSS unit '{unit}'."));
+            None
         }
     }
 

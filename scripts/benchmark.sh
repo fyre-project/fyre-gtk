@@ -56,11 +56,11 @@ fi
 
 echo "==> [5/5] Running Release Debug-Overlay / DevTools Symbol Strip Audit (nm)..."
 for bin in "$SHOWCASE_BIN" "$STARTER_BIN"; do
-  if nm "$bin" 2>/dev/null | grep -E 'FyreDevToolsServer|FyreDiagnosticsOverlay|FyreNodeHighlightOverlay' >/dev/null; then
+  if nm "$bin" 2>/dev/null | grep -E 'FyreDevToolsServer|FyreDiagnosticsOverlay|FyreNodeHighlightOverlay|DevToolsSecurityGuard|devtools_guard' >/dev/null; then
     echo "ERROR: Debug-only DevTools/Overlay symbols leaked into Release binary $bin!" >&2
     exit 1
   fi
 done
-echo "  [PASS] nm confirms ZERO FyreDevToolsServer / FyreDiagnosticsOverlay / FyreNodeHighlightOverlay symbols in Release binaries."
+echo "  [PASS] nm confirms ZERO FyreDevToolsServer / FyreDiagnosticsOverlay / FyreNodeHighlightOverlay / DevToolsSecurityGuard symbols in Release binaries."
 
 echo "==> ALL Release build, performance, 16-route, privacy, and symbol-strip gates PASSED!"

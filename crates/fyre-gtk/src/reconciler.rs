@@ -20,8 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fyre_bridge::{
-    FyreControlState, FyreDiagnostic, FyreInputEvent, FyreInteractionStates, FyreNodeId,
-    FyreNodeKind, FyreRect, FyreScrollMetrics, GeometrySnapshot, diag_codes,
+    DraftReconcileAction, FyreControlState, FyreDiagnostic, FyreInputEvent, FyreInteractionStates,
+    FyreNodeId, FyreNodeKind, FyreRect, FyreScrollMetrics, FyreTextDraftState, GeometrySnapshot,
+    UrlContext, diag_codes, next_commit_sequence, utf8_byte_offset_to_utf16,
+    utf16_offset_to_utf8_byte,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -64,6 +66,8 @@ struct EventEmitter {
     suppress: Rc<Cell<bool>>,
     notify_cb: EventCallbackSlot,
     notify_scheduled: Rc<Cell<bool>>,
+    edit_revisions: Rc<RefCell<HashMap<FyreNodeId, u64>>>,
+    text_drafts: Rc<RefCell<HashMap<FyreNodeId, FyreTextDraftState>>>,
 }
 
 impl EventEmitter {
@@ -73,6 +77,8 @@ impl EventEmitter {
             suppress,
             notify_cb: Rc::new(RefCell::new(None)),
             notify_scheduled: Rc::new(Cell::new(false)),
+            edit_revisions: Rc::new(RefCell::new(HashMap::new())),
+            text_drafts: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
@@ -81,6 +87,67 @@ impl EventEmitter {
             return;
         }
         self.queue.borrow_mut().push(ev);
+        self.schedule_notify();
+    }
+
+    /// Emits a strictly unidirectional `FyreInputEvent::EditControl` with a strictly monotonic
+    /// per-node `edit_revision` (`SPEC.md` §4.2 & §4.4.5).
+    fn emit_edit_control(&self, node_id: FyreNodeId, state: FyreControlState) {
+        if self.suppress.get() {
+            return;
+        }
+        let rev = {
+            let mut map = self.edit_revisions.borrow_mut();
+            let entry = map.entry(node_id).or_insert(0);
+            *entry = next_commit_sequence(*entry);
+            *entry
+        };
+        self.queue
+            .borrow_mut()
+            .push(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                node_id,
+                state,
+                edit_revision: rev,
+            }));
+        self.schedule_notify();
+    }
+
+    /// Records a local text draft edit + UTF-16 selection and emits `EditControl` with a
+    /// strictly monotonic `edit_revision` (`SPEC.md` §4.4.5).
+    fn emit_text_edit(
+        &self,
+        node_id: FyreNodeId,
+        new_text: String,
+        selection_start_utf16: Option<i32>,
+        selection_end_utf16: Option<i32>,
+    ) {
+        if self.suppress.get() {
+            return;
+        }
+        let rev = {
+            let mut drafts = self.text_drafts.borrow_mut();
+            let draft = drafts
+                .entry(node_id)
+                .or_insert_with(|| FyreTextDraftState::new(""));
+            let r = draft.record_local_edit(
+                new_text.clone(),
+                selection_start_utf16,
+                selection_end_utf16,
+            );
+            self.edit_revisions.borrow_mut().insert(node_id, r);
+            r
+        };
+        self.queue
+            .borrow_mut()
+            .push(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+                node_id,
+                state: FyreControlState::Text {
+                    value: new_text,
+                    selection_start: selection_start_utf16,
+                    selection_end: selection_end_utf16,
+                },
+                edit_revision: rev,
+            }));
         self.schedule_notify();
     }
 
@@ -103,6 +170,19 @@ impl EventEmitter {
             }
         });
     }
+}
+
+/// Lightweight row snapshot stored in `gio::ListStore` for virtualized `gtk4::ListView`
+/// (`<List>`, `<LazyVStack>`, and `<Table>`). Only visible rows are bound to GTK widgets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VirtualRowData {
+    node_id: FyreNodeId,
+    key: String,
+    title: String,
+    subtitle: Option<String>,
+    icon: Option<String>,
+    cells: Vec<String>,
+    is_table_row: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -148,9 +228,13 @@ enum NodeDynamicState {
         tab_keys: Rc<RefCell<Vec<String>>>,
         tab_titles: Vec<String>,
     },
-    List {
+    VirtualList {
+        model: gio::ListStore,
+        selection: gtk4::SingleSelection,
         row_keys: Rc<RefCell<Vec<String>>>,
-        row_wrappers: Vec<gtk4::ListBoxRow>,
+        row_node_ids: Rc<RefCell<Vec<FyreNodeId>>>,
+        last_rows: Vec<VirtualRowData>,
+        last_subtree_sig: u64,
     },
     Shape {
         spec: Rc<RefCell<ShapeDrawSpec>>,
@@ -179,9 +263,14 @@ enum NodeDynamicState {
         columns: i32,
     },
     Table {
-        header_widgets: Vec<gtk4::Widget>,
+        header_box: gtk4::Box,
+        model: gio::ListStore,
+        selection: gtk4::SingleSelection,
+        row_keys: Rc<RefCell<Vec<String>>>,
+        row_node_ids: Rc<RefCell<Vec<FyreNodeId>>>,
         col_titles: Vec<String>,
-        row_cells: Vec<Vec<FyreNodeId>>,
+        last_rows: Vec<VirtualRowData>,
+        last_subtree_sig: u64,
     },
     FlowBox {
         wrappers: Vec<gtk4::FlowBoxChild>,
@@ -223,13 +312,14 @@ pub struct FyreGtkReconciler {
     root_container: gtk4::Box,
     toast_overlay: adw::ToastOverlay,
     content_box: gtk4::Box,
-    css_provider: gtk4::CssProvider,
+    base_css_provider: gtk4::CssProvider,
+    node_css_providers: HashMap<FyreNodeId, gtk4::CssProvider>,
     css_parse_errors: Rc<RefCell<Vec<String>>>,
     nodes: HashMap<FyreNodeId, MountedNode>,
     paint_order: Vec<FyreNodeId>,
     node_css: BTreeMap<FyreNodeId, String>,
-    css_dirty: bool,
     alert_dialogs: HashMap<FyreNodeId, adw::AlertDialog>,
+    modal_dialogs: HashMap<FyreNodeId, adw::Dialog>,
     last_announced: HashMap<FyreNodeId, String>,
     announce_count: usize,
     emitter: EventEmitter,
@@ -238,6 +328,8 @@ pub struct FyreGtkReconciler {
     is_frozen_snapshot: bool,
     last_document_generation: u64,
     last_store_version: u64,
+    last_geometry_synced_version: u64,
+    last_geometry_synced_gen: u64,
     last_root_id: Option<FyreNodeId>,
     last_focused_node: Option<FyreNodeId>,
     last_reduced_motion: bool,
@@ -272,11 +364,11 @@ impl FyreGtkReconciler {
         toast_overlay.set_child(Some(&content_box));
         root_container.append(&toast_overlay);
 
-        let css_provider = gtk4::CssProvider::new();
+        let base_css_provider = gtk4::CssProvider::new();
         let css_parse_errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         {
             let errs = Rc::clone(&css_parse_errors);
-            css_provider.connect_parsing_error(move |_, section, err| {
+            base_css_provider.connect_parsing_error(move |_, section, err| {
                 errs.borrow_mut().push(format!(
                     "{}:{}: {}",
                     section.start_location().lines() + 1,
@@ -285,10 +377,11 @@ impl FyreGtkReconciler {
                 ));
             });
         }
+        base_css_provider.load_from_string(BASE_FYRE_GTK_CSS);
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
-                &css_provider,
+                &base_css_provider,
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
         }
@@ -344,13 +437,14 @@ impl FyreGtkReconciler {
             root_container,
             toast_overlay,
             content_box,
-            css_provider,
+            base_css_provider,
+            node_css_providers: HashMap::new(),
             css_parse_errors,
             nodes: HashMap::new(),
             paint_order: Vec::new(),
             node_css: BTreeMap::new(),
-            css_dirty: true,
             alert_dialogs: HashMap::new(),
+            modal_dialogs: HashMap::new(),
             last_announced: HashMap::new(),
             announce_count: 0,
             emitter,
@@ -359,6 +453,8 @@ impl FyreGtkReconciler {
             is_frozen_snapshot: false,
             last_document_generation: u64::MAX,
             last_store_version: u64::MAX,
+            last_geometry_synced_version: u64::MAX,
+            last_geometry_synced_gen: u64::MAX,
             last_root_id: None,
             last_focused_node: None,
             last_reduced_motion: false,
@@ -416,6 +512,17 @@ impl FyreGtkReconciler {
     #[must_use]
     pub fn alert_dialog(&self, node_id: FyreNodeId) -> Option<&adw::AlertDialog> {
         self.alert_dialogs.get(&node_id)
+    }
+
+    #[must_use]
+    pub fn modal_dialog(&self, node_id: FyreNodeId) -> Option<&adw::Dialog> {
+        self.modal_dialogs.get(&node_id)
+    }
+
+    /// Number of active per-node scoped `gtk4::CssProvider`s attached to the display.
+    #[must_use]
+    pub fn scoped_css_provider_count(&self) -> usize {
+        self.node_css_providers.len()
     }
 
     /// Returns any GTK 4 CSS parser warnings/errors captured by `gtk4::CssProvider`.
@@ -515,7 +622,7 @@ impl FyreGtkReconciler {
         let reduced_motion_changed = reduced_motion != self.last_reduced_motion;
         let has_async_ready = !self.pending_async_images.is_empty();
 
-        // Fast O(1) no-op path when nothing changed at all
+        // Fast O(1) no-op path when nothing changed at all (NEVER rebuild geometry if already synced!)
         if !document_reset
             && store_ver == self.last_store_version
             && !lifecycle_changed
@@ -524,8 +631,13 @@ impl FyreGtkReconciler {
             && scroll_commands.is_empty()
             && focused_id == self.last_focused_node
         {
-            if let Some(geom) = geometry {
+            if let Some(geom) = geometry
+                && (self.last_geometry_synced_version != store_ver
+                    || self.last_geometry_synced_gen != doc_gen)
+            {
                 self.sync_geometry(store, geom);
+                self.last_geometry_synced_version = store_ver;
+                self.last_geometry_synced_gen = doc_gen;
             }
             return;
         }
@@ -545,14 +657,7 @@ impl FyreGtkReconciler {
                 .filter(|id| store.node(*id).is_none())
                 .collect();
             for stale_id in stale_ids {
-                if let Some(mounted) = self.nodes.remove(&stale_id) {
-                    detach_from_parent(&mounted.widget);
-                }
-                if self.node_css.remove(&stale_id).is_some() {
-                    self.css_dirty = true;
-                }
-                self.alert_dialogs.remove(&stale_id);
-                self.last_announced.remove(&stale_id);
+                self.cleanup_removed_node_state(stale_id);
             }
         }
 
@@ -599,22 +704,7 @@ impl FyreGtkReconciler {
             .filter(|id| !reachable.contains(id))
             .collect();
         for uid in unreachable_ids {
-            if let Some(mounted) = self.nodes.remove(&uid) {
-                detach_from_parent(&mounted.widget);
-            }
-            if self.node_css.remove(&uid).is_some() {
-                self.css_dirty = true;
-            }
-            self.alert_dialogs.remove(&uid);
-            self.last_announced.remove(&uid);
-        }
-
-        // Reload GTK 4 CssProvider ONLY when scoped CSS actually changed
-        if self.css_dirty {
-            self.css_parse_errors.borrow_mut().clear();
-            let full_css = self.compiled_css();
-            self.css_provider.load_from_string(&full_css);
-            self.css_dirty = false;
+            self.cleanup_removed_node_state(uid);
         }
 
         // Second pass for ARIA `labelled_by` / `described_by` relations (relations only — NO announce spam!)
@@ -632,16 +722,30 @@ impl FyreGtkReconciler {
             self.last_focused_node = focused_id;
         }
 
-        // Immediate scroll & geometry sync (for headless/immediate callers)
+        // Immediate scroll & geometry sync (using O(N) bottom-up text map computed at most once)
         if !scroll_commands.is_empty() {
             self.apply_scroll_commands(scroll_commands, reduced_motion);
         }
+        let precomputed_texts = if geometry.is_some() || geometry_arc.is_some() {
+            Some(store.compute_all_text_contents(&self.paint_order))
+        } else {
+            None
+        };
         if let Some(geom) = geometry {
-            self.sync_geometry(store, geom);
+            self.sync_geometry_with_texts(
+                precomputed_texts.as_ref().expect("computed above"),
+                geom,
+            );
+            self.last_geometry_synced_version = store_ver;
+            self.last_geometry_synced_gen = doc_gen;
         }
 
         // Schedule post-allocation scroll & geometry sync after GTK finishes layout allocation!
-        self.schedule_post_layout_sync(store, scroll_commands, geometry_arc);
+        self.schedule_post_layout_sync(
+            precomputed_texts.as_ref(),
+            scroll_commands,
+            geometry_arc,
+        );
 
         self.last_document_generation = doc_gen;
         self.last_store_version = store_ver;
@@ -651,6 +755,63 @@ impl FyreGtkReconciler {
         self.pending_async_images.clear();
 
         self.suppress_signals.set(false);
+    }
+
+    fn cleanup_removed_node_state(&mut self, id: FyreNodeId) {
+        if let Some(mounted) = self.nodes.remove(&id) {
+            detach_mounted_children(&mounted);
+            detach_from_parent(&mounted.widget);
+        }
+        self.remove_node_css_provider(id);
+        self.node_css.remove(&id);
+        self.alert_dialogs.remove(&id);
+        if let Some(dlg) = self.modal_dialogs.remove(&id)
+            && dlg.parent().is_some()
+        {
+            dlg.close();
+        }
+        self.last_announced.remove(&id);
+        self.emitter.edit_revisions.borrow_mut().remove(&id);
+        self.emitter.text_drafts.borrow_mut().remove(&id);
+    }
+
+    fn remove_node_css_provider(&mut self, id: FyreNodeId) {
+        if let Some(prov) = self.node_css_providers.remove(&id)
+            && gtk4::is_initialized_main_thread()
+            && let Some(display) = gdk::Display::default()
+        {
+            gtk4::style_context_remove_provider_for_display(&display, &prov);
+        }
+    }
+
+    fn update_node_css_provider(&mut self, id: FyreNodeId, css_rule: &str) {
+        if css_rule.is_empty() {
+            self.remove_node_css_provider(id);
+            return;
+        }
+        if let Some(existing) = self.node_css_providers.get(&id) {
+            existing.load_from_string(css_rule);
+            return;
+        }
+        let prov = gtk4::CssProvider::new();
+        let errs = Rc::clone(&self.css_parse_errors);
+        prov.connect_parsing_error(move |_, section, err| {
+            errs.borrow_mut().push(format!(
+                "{}:{}: {}",
+                section.start_location().lines() + 1,
+                section.start_location().line_chars() + 1,
+                err.message()
+            ));
+        });
+        prov.load_from_string(css_rule);
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &prov,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            );
+        }
+        self.node_css_providers.insert(id, prov);
     }
 
     fn teardown_all_iterative(&mut self) {
@@ -669,10 +830,27 @@ impl FyreGtkReconciler {
         for (_, mounted) in self.nodes.drain() {
             detach_mounted_children(&mounted);
         }
+        if gtk4::is_initialized_main_thread()
+            && let Some(display) = gdk::Display::default()
+        {
+            for (_, prov) in self.node_css_providers.drain() {
+                gtk4::style_context_remove_provider_for_display(&display, &prov);
+            }
+        } else {
+            self.node_css_providers.clear();
+        }
         self.node_css.clear();
         self.alert_dialogs.clear();
+        for (_, dlg) in self.modal_dialogs.drain() {
+            if dlg.parent().is_some() {
+                dlg.close();
+            }
+        }
         self.last_announced.clear();
-        self.css_dirty = true;
+        self.emitter.edit_revisions.borrow_mut().clear();
+        self.emitter.text_drafts.borrow_mut().clear();
+        self.last_geometry_synced_version = u64::MAX;
+        self.last_geometry_synced_gen = u64::MAX;
     }
 
     /// 100% iterative two-phase DFS subtree reconciler (zero recursion; safe at 2,000+ depth).
@@ -733,9 +911,19 @@ impl FyreGtkReconciler {
                     if existing_matches {
                         let needs_update = {
                             let m = &self.nodes[&nid];
+                            let virtual_changed = match &m.dynamic {
+                                NodeDynamicState::VirtualList {
+                                    last_subtree_sig, ..
+                                }
+                                | NodeDynamicState::Table {
+                                    last_subtree_sig, ..
+                                } => compute_virtual_subtree_sig(store, node) != *last_subtree_sig,
+                                _ => false,
+                            };
                             m.last_version != node.version
                                 || m.last_style_version != node.style_version
                                 || m.mounted_children != mounted_child_ids
+                                || virtual_changed
                                 || (lifecycle_changed && node.attr("context").is_some())
                                 || (reduced_motion_changed && node.tag == "Spinner")
                                 || async_forced
@@ -798,25 +986,15 @@ impl FyreGtkReconciler {
             return (node.child_ids.clone(), None);
         }
         match node.tag.as_str() {
-            // Leaf text / control widgets do not mount child GTK widgets
+            // Leaf text / control widgets AND virtualized `gtk4::ListView` containers
+            // (`List`, `LazyVStack`, `Table`) do NOT eagerly mount all child rows as GTK widgets!
             "Text" | "Label" | "Heading" | "Title" | "Badge" | "Button" | "Link"
             | "NavigationLink" | "Banner" | "Toast" | "Toggle" | "SwitchRow" | "Checkbox"
             | "Slider" | "Stepper" | "Picker" | "TextField" | "SecureField" | "TextEditor"
             | "SearchBar" | "ColorPicker" | "DatePicker" | "ProgressView" | "Gauge"
             | "Spinner" | "Spacer" | "Divider" | "Dialog" | "Canvas" | "Rectangle"
-            | "RoundedRectangle" | "Circle" | "Capsule" | "Image" => (Vec::new(), None),
-            "Table" => {
-                // Visit TableRow cells directly so cell widgets are built bottom-up
-                let mut cells = Vec::new();
-                for &cid in &node.child_ids {
-                    if let Some(row) = store.node(cid)
-                        && row.tag == "TableRow"
-                    {
-                        cells.extend(row.child_ids.iter().copied());
-                    }
-                }
-                (cells, None)
-            }
+            | "RoundedRectangle" | "Circle" | "Capsule" | "Image"
+            | "List" | "LazyVStack" | "Table" => (Vec::new(), None),
             "AsyncImage" => {
                 let src = node.attr("src").unwrap_or("");
                 let mut diags = Vec::new();
@@ -1316,7 +1494,7 @@ impl FyreGtkReconciler {
                 let active = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_checked)
+                    .and_then(FyreControlState::as_bool)
                     .unwrap_or_else(|| {
                         safe.explicit_bool(
                             "isOn",
@@ -1327,10 +1505,7 @@ impl FyreGtkReconciler {
                 let emitter = self.emitter.clone();
                 let nid = node.id;
                 row.connect_active_notify(move |sw| {
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::Checked(sw.is_active()),
-                    }));
+                    emitter.emit_edit_control(nid, FyreControlState::Checked(sw.is_active()));
                 });
                 row.upcast()
             }
@@ -1354,16 +1529,13 @@ impl FyreGtkReconciler {
                 let expanded = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_checked)
+                    .and_then(FyreControlState::as_bool)
                     .map_or(attr_expanded, |c| c || attr_expanded);
                 row.set_expanded(expanded);
                 let emitter = self.emitter.clone();
                 let nid = node.id;
                 row.connect_expanded_notify(move |r| {
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::Checked(r.is_expanded()),
-                    }));
+                    emitter.emit_edit_control(nid, FyreControlState::Checked(r.is_expanded()));
                 });
                 row.upcast()
             }
@@ -1507,8 +1679,10 @@ impl FyreGtkReconciler {
                 let btn = gtk4::Button::with_label(&label_text);
                 btn.add_css_class("flat");
                 let dest = Rc::new(RefCell::new(
-                    safe.safe_url("destination", false, &mut attr_diags)
-                        .or_else(|| safe.safe_url("href", false, &mut attr_diags)),
+                    safe.safe_url_for_context("destination", UrlContext::Navigation, &mut attr_diags)
+                        .or_else(|| {
+                            safe.safe_url_for_context("href", UrlContext::Navigation, &mut attr_diags)
+                        }),
                 ));
                 let pres = Rc::new(RefCell::new(node.attr("presentation").map(str::to_owned)));
                 let emitter = self.emitter.clone();
@@ -1554,7 +1728,7 @@ impl FyreGtkReconciler {
                 if let Some(sel) = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_first_selection)
+                    .and_then(FyreControlState::as_selection)
                     .or_else(|| node.attr("selection"))
                     && let Some(pos) = tab_keys.iter().position(|id| id == sel)
                 {
@@ -1567,10 +1741,7 @@ impl FyreGtkReconciler {
                 let nid = node.id;
                 notebook.connect_switch_page(move |_, _, page_num| {
                     if let Some(key) = keys_c.borrow().get(page_num as usize).cloned() {
-                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                            node_id: nid,
-                            state: FyreControlState::single_selection(key),
-                        }));
+                        emitter.emit_edit_control(nid, FyreControlState::single_selection(key));
                     }
                 });
                 dynamic = NodeDynamicState::TabView { tab_keys: keys_rc, tab_titles };
@@ -1591,61 +1762,47 @@ impl FyreGtkReconciler {
                 inner_box = Some(inner);
                 sw.upcast()
             }
-            "List" => {
-                let list = gtk4::ListBox::new();
-                list.add_css_class("boxed-list");
-                let mode = match node.attr("selectionMode").unwrap_or("single") {
-                    "none" => gtk4::SelectionMode::None,
-                    "multiple" => gtk4::SelectionMode::Multiple,
-                    _ => gtk4::SelectionMode::Single,
+            "List" | "LazyVStack" => {
+                let rows = collect_virtual_list_rows(store, node);
+                let subtree_sig = compute_virtual_subtree_sig(store, node);
+                let parts = build_virtual_list_view(node, &rows, &self.emitter, false);
+                if node.tag == "List" {
+                    parts.list_view.add_css_class("boxed-list");
+                }
+                parts.list_view.add_css_class("fyre-virtual-list");
+                dynamic = NodeDynamicState::VirtualList {
+                    model: parts.model,
+                    selection: parts.selection,
+                    row_keys: parts.row_keys,
+                    row_node_ids: parts.row_node_ids,
+                    last_rows: rows,
+                    last_subtree_sig: subtree_sig,
                 };
-                list.set_selection_mode(mode);
-                let mut keys = Vec::with_capacity(child_ids.len());
-                let mut wrappers = Vec::with_capacity(child_ids.len());
-                for (idx, (&cid, cw)) in child_ids.iter().zip(child_widgets.iter()).enumerate() {
-                    let key = list_row_key(store, cid, idx);
-                    keys.push(key);
-                    let row = wrap_list_box_row(cw);
-                    list.append(&row);
-                    wrappers.push(row);
-                }
-                if let Some(sel) = node
-                    .control_state
-                    .as_ref()
-                    .and_then(FyreControlState::as_first_selection)
-                    .or_else(|| node.attr("selection"))
-                    && let Some(pos) = keys.iter().position(|k| k == sel)
-                    && let Some(row) = wrappers.get(pos)
-                {
-                    list.select_row(Some(row));
-                }
-                let keys_rc = Rc::new(RefCell::new(keys));
-                let keys_c = Rc::clone(&keys_rc);
-                let emitter = self.emitter.clone();
-                let nid = node.id;
-                list.connect_row_selected(move |_, row_opt| {
-                    if let Some(row) = row_opt
-                        && let Ok(idx) = usize::try_from(row.index())
-                        && let Some(key) = keys_c.borrow().get(idx).cloned()
-                    {
-                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                            node_id: nid,
-                            state: FyreControlState::single_selection(key),
-                        }));
-                    }
-                });
-                dynamic = NodeDynamicState::List { row_keys: keys_rc, row_wrappers: wrappers };
-                list.upcast()
+                parts.list_view.upcast()
             }
             "Table" => {
-                let grid = gtk4::Grid::new();
-                grid.set_row_spacing(6);
-                grid.set_column_spacing(12);
-                grid.add_css_class("fyre-table");
-                let (header_widgets, col_titles, row_cells) =
-                    self.populate_table_grid(&grid, store, node);
-                dynamic = NodeDynamicState::Table { header_widgets, col_titles, row_cells };
-                grid.upcast()
+                let container = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                container.add_css_class("fyre-table");
+                let header_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+                header_box.add_css_class("fyre-table-header");
+                let col_titles = self.populate_table_header_box(&header_box, store, node);
+                let rows = collect_virtual_table_rows(store, node);
+                let subtree_sig = compute_virtual_subtree_sig(store, node);
+                let parts = build_virtual_list_view(node, &rows, &self.emitter, true);
+                parts.list_view.add_css_class("fyre-virtual-table");
+                container.append(&header_box);
+                container.append(&parts.list_view);
+                dynamic = NodeDynamicState::Table {
+                    header_box,
+                    model: parts.model,
+                    selection: parts.selection,
+                    row_keys: parts.row_keys,
+                    row_node_ids: parts.row_node_ids,
+                    col_titles,
+                    last_rows: rows,
+                    last_subtree_sig: subtree_sig,
+                };
+                container.upcast()
             }
             "TableColumn" | "TableRow" | "TableCell" => {
                 let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -1674,7 +1831,7 @@ impl FyreGtkReconciler {
                 let expanded = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_checked)
+                    .and_then(FyreControlState::as_bool)
                     .map_or(attr_expanded, |c| c || attr_expanded);
                 exp.set_expanded(expanded);
                 let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -1684,10 +1841,7 @@ impl FyreGtkReconciler {
                 let emitter = self.emitter.clone();
                 let nid = node.id;
                 exp.connect_expanded_notify(move |e| {
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::Checked(e.is_expanded()),
-                    }));
+                    emitter.emit_edit_control(nid, FyreControlState::Checked(e.is_expanded()));
                 });
                 exp.upcast()
             }
@@ -1713,11 +1867,32 @@ impl FyreGtkReconciler {
             "Modal" => {
                 let modal_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
                 modal_box.add_css_class("card");
-                modal_box.set_visible(safe.explicit_bool("open", true));
+                let is_open = if node.attr("is-presented").is_some() {
+                    safe.explicit_bool("is-presented", false)
+                } else {
+                    safe.explicit_bool("open", true)
+                };
+                modal_box.set_visible(is_open);
                 if let Some(title) = node.attr("title") {
+                    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                     let lbl = gtk4::Label::new(Some(title));
                     lbl.add_css_class("title-3");
-                    header_labels.push(lbl.upcast());
+                    lbl.set_hexpand(true);
+                    lbl.set_xalign(0.0);
+                    let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+                    close_btn.add_css_class("flat");
+                    let emitter = self.emitter.clone();
+                    let nid = node.id;
+                    close_btn.connect_clicked(move |_| {
+                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::CustomEvent {
+                            node_id: nid,
+                            name: "dismiss".to_owned(),
+                            detail_json: None,
+                        }));
+                    });
+                    bar.append(&lbl);
+                    bar.append(&close_btn);
+                    header_labels.push(bar.upcast());
                 }
                 reconcile_box_children(&modal_box, &header_labels, child_widgets);
                 modal_box.upcast()
@@ -1845,10 +2020,7 @@ impl FyreGtkReconciler {
                 let emitter = self.emitter.clone();
                 let nid = node.id;
                 sw.connect_state_set(move |_, state| {
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::Checked(state),
-                    }));
+                    emitter.emit_edit_control(nid, FyreControlState::Checked(state));
                     glib::Propagation::Proceed
                 });
                 let label_text = node
@@ -1883,17 +2055,14 @@ impl FyreGtkReconciler {
                 let checked = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_checked)
+                    .and_then(FyreControlState::as_bool)
                     .unwrap_or_else(|| safe.presence_bool("checked"));
                 cb.set_active(checked);
                 cb.set_inconsistent(safe.presence_bool("inconsistent"));
                 let emitter = self.emitter.clone();
                 let nid = node.id;
                 cb.connect_toggled(move |c| {
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::Checked(c.is_active()),
-                    }));
+                    emitter.emit_edit_control(nid, FyreControlState::Checked(c.is_active()));
                 });
                 cb.upcast()
             }
@@ -1906,7 +2075,7 @@ impl FyreGtkReconciler {
                 let val = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_numeric)
+                    .and_then(FyreControlState::as_number)
                     .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
                     .clamp(min_v, max_v);
                 scale.set_value(val);
@@ -1916,15 +2085,15 @@ impl FyreGtkReconciler {
                 let nid = node.id;
                 scale.connect_value_changed(move |sc| {
                     let (lo, hi, st) = bounds_c.get();
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::numeric_with_bounds(
+                    emitter.emit_edit_control(
+                        nid,
+                        FyreControlState::number_with_bounds(
                             sc.value(),
                             Some(lo),
                             Some(hi),
                             Some(st),
                         ),
-                    }));
+                    );
                 });
                 dynamic = NodeDynamicState::Slider { bounds };
                 scale.upcast()
@@ -1936,7 +2105,7 @@ impl FyreGtkReconciler {
                 let val = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_numeric)
+                    .and_then(FyreControlState::as_number)
                     .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
                     .clamp(min_v, max_v);
                 spin.set_value(val);
@@ -1946,15 +2115,15 @@ impl FyreGtkReconciler {
                 let nid = node.id;
                 spin.connect_value_changed(move |sp| {
                     let (lo, hi, st) = bounds_c.get();
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::numeric_with_bounds(
+                    emitter.emit_edit_control(
+                        nid,
+                        FyreControlState::number_with_bounds(
                             sp.value(),
                             Some(lo),
                             Some(hi),
                             Some(st),
                         ),
-                    }));
+                    );
                 });
                 dynamic = NodeDynamicState::Stepper { bounds };
                 spin.upcast()
@@ -1966,7 +2135,7 @@ impl FyreGtkReconciler {
                 if let Some(sel) = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_first_selection)
+                    .and_then(FyreControlState::as_selection)
                     .or_else(|| node.attr("selection"))
                     && let Some(idx) = options.iter().position(|o| o == sel)
                 {
@@ -1979,10 +2148,7 @@ impl FyreGtkReconciler {
                 let nid = node.id;
                 dd.connect_selected_notify(move |d| {
                     if let Some(opt) = opts_c.borrow().get(d.selected() as usize).cloned() {
-                        emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                            node_id: nid,
-                            state: FyreControlState::single_selection(opt),
-                        }));
+                        emitter.emit_edit_control(nid, FyreControlState::single_selection(opt));
                     }
                 });
                 dynamic = NodeDynamicState::Picker { options: opts_rc };
@@ -2000,13 +2166,18 @@ impl FyreGtkReconciler {
                     .or_else(|| node.attr("value"))
                     .unwrap_or("");
                 entry.set_text(val);
+                self.emitter
+                    .text_drafts
+                    .borrow_mut()
+                    .insert(node.id, FyreTextDraftState::new(val));
                 let emitter = self.emitter.clone();
                 let nid = node.id;
                 entry.connect_changed(move |e| {
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::text(e.text().to_string()),
-                    }));
+                    let txt = e.text().to_string();
+                    let pos = e.position().max(0) as usize;
+                    let byte_off = char_offset_to_utf8_byte(&txt, pos);
+                    let utf16_pos = utf8_byte_offset_to_utf16(&txt, byte_off);
+                    emitter.emit_text_edit(nid, txt, Some(utf16_pos), Some(utf16_pos));
                 });
                 entry.upcast()
             }
@@ -2023,13 +2194,16 @@ impl FyreGtkReconciler {
                     .or_else(|| node.attr("value"))
                     .unwrap_or("");
                 pw.set_text(val);
+                self.emitter
+                    .text_drafts
+                    .borrow_mut()
+                    .insert(node.id, FyreTextDraftState::new(val));
                 let emitter = self.emitter.clone();
                 let nid = node.id;
                 pw.connect_changed(move |e| {
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::text(e.text().to_string()),
-                    }));
+                    let txt = e.text().to_string();
+                    let utf16_end = utf8_byte_offset_to_utf16(&txt, txt.len());
+                    emitter.emit_text_edit(nid, txt, Some(utf16_end), Some(utf16_end));
                 });
                 pw.upcast()
             }
@@ -2045,14 +2219,18 @@ impl FyreGtkReconciler {
                     .unwrap_or_else(|| store.text_content(node.id));
                 let buf = tv.buffer();
                 buf.set_text(&val);
+                self.emitter
+                    .text_drafts
+                    .borrow_mut()
+                    .insert(node.id, FyreTextDraftState::new(&val));
                 let emitter = self.emitter.clone();
                 let nid = node.id;
                 buf.connect_changed(move |b| {
                     let txt = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::text(txt),
-                    }));
+                    let cur_char = b.cursor_position().max(0) as usize;
+                    let byte_off = char_offset_to_utf8_byte(&txt, cur_char);
+                    let utf16_pos = utf8_byte_offset_to_utf16(&txt, byte_off);
+                    emitter.emit_text_edit(nid, txt, Some(utf16_pos), Some(utf16_pos));
                 });
                 tv.upcast()
             }
@@ -2068,6 +2246,10 @@ impl FyreGtkReconciler {
                     .or_else(|| node.attr("value"))
                     .unwrap_or("");
                 se.set_text(val);
+                self.emitter
+                    .text_drafts
+                    .borrow_mut()
+                    .insert(node.id, FyreTextDraftState::new(val));
                 let last_emitted = Rc::new(RefCell::new(val.to_owned()));
                 // Wire immediate `connect_changed` so typed characters sync without 150ms loss
                 {
@@ -2078,10 +2260,8 @@ impl FyreGtkReconciler {
                         let txt = e.text().to_string();
                         if *last.borrow() != txt {
                             *last.borrow_mut() = txt.clone();
-                            emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::text(txt),
-                            }));
+                            let utf16_end = utf8_byte_offset_to_utf16(&txt, txt.len());
+                            emitter.emit_text_edit(nid, txt, Some(utf16_end), Some(utf16_end));
                         }
                     });
                 }
@@ -2094,10 +2274,8 @@ impl FyreGtkReconciler {
                         let txt = e.text().to_string();
                         if *last.borrow() != txt {
                             *last.borrow_mut() = txt.clone();
-                            emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                                node_id: nid,
-                                state: FyreControlState::text(txt),
-                            }));
+                            let utf16_end = utf8_byte_offset_to_utf16(&txt, txt.len());
+                            emitter.emit_text_edit(nid, txt, Some(utf16_end), Some(utf16_end));
                         }
                     });
                 }
@@ -2113,7 +2291,7 @@ impl FyreGtkReconciler {
                 let color_str = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_color)
+                    .and_then(control_state_as_color)
                     .or_else(|| node.attr("value"))
                     .unwrap_or("#3584e4");
                 if let Ok(rgba) = gdk::RGBA::parse(color_str) {
@@ -2123,10 +2301,7 @@ impl FyreGtkReconciler {
                 let nid = node.id;
                 btn.connect_rgba_notify(move |b| {
                     let c = b.rgba().to_string();
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::Color(c),
-                    }));
+                    emitter.emit_edit_control(nid, FyreControlState::Color(c));
                 });
                 btn.upcast()
             }
@@ -2138,10 +2313,7 @@ impl FyreGtkReconciler {
                 cal.connect_day_selected(move |c| {
                     let dt = c.date();
                     let iso = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day_of_month());
-                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
-                        node_id: nid,
-                        state: FyreControlState::Date(iso),
-                    }));
+                    emitter.emit_edit_control(nid, FyreControlState::Date(iso));
                 });
                 cal.upcast()
             }
@@ -2156,7 +2328,7 @@ impl FyreGtkReconciler {
                 let val = node
                     .control_state
                     .as_ref()
-                    .and_then(FyreControlState::as_numeric)
+                    .and_then(FyreControlState::as_number)
                     .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
                     .clamp(min_v, max_v);
                 lb.set_value(val);
@@ -2501,7 +2673,7 @@ impl FyreGtkReconciler {
                     let active = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_checked)
+                        .and_then(FyreControlState::as_bool)
                         .unwrap_or_else(|| {
                             safe.explicit_bool(
                                 "isOn",
@@ -2535,7 +2707,7 @@ impl FyreGtkReconciler {
                     let expanded = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_checked)
+                        .and_then(FyreControlState::as_bool)
                         .unwrap_or_else(|| {
                             safe.explicit_bool("isExpanded", safe.presence_bool("expanded"))
                         });
@@ -2734,8 +2906,10 @@ impl FyreGtkReconciler {
                     mounted.dynamic
                 {
                     *dest.borrow_mut() = safe
-                        .safe_url("destination", false, &mut attr_diags)
-                        .or_else(|| safe.safe_url("href", false, &mut attr_diags));
+                        .safe_url_for_context("destination", UrlContext::Navigation, &mut attr_diags)
+                        .or_else(|| {
+                            safe.safe_url_for_context("href", UrlContext::Navigation, &mut attr_diags)
+                        });
                     *presentation.borrow_mut() = node.attr("presentation").map(str::to_owned);
                 }
             }
@@ -2787,7 +2961,7 @@ impl FyreGtkReconciler {
                     if let Some(sel) = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_first_selection)
+                        .and_then(FyreControlState::as_selection)
                         .or_else(|| node.attr("selection"))
                         && let Some(pos) = new_keys.iter().position(|id| id == sel)
                     {
@@ -2799,77 +2973,52 @@ impl FyreGtkReconciler {
                     }
                 }
             }
-            "List" => {
-                if let Some(list) = mounted.widget.downcast_ref::<gtk4::ListBox>() {
-                    let mode = match node.attr("selectionMode").unwrap_or("single") {
-                        "none" => gtk4::SelectionMode::None,
-                        "multiple" => gtk4::SelectionMode::Multiple,
-                        _ => gtk4::SelectionMode::Single,
-                    };
-                    list.set_selection_mode(mode);
-                    if let NodeDynamicState::List { ref row_keys, ref mut row_wrappers } =
-                        mounted.dynamic
-                    {
-                        let new_keys: Vec<String> = child_ids
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, &cid)| list_row_key(store, cid, idx))
-                            .collect();
-                        if children_changed {
-                            for old_row in row_wrappers.drain(..) {
-                                // Detach wrapped child before removing synthetic wrapper
-                                if !child_widgets
-                                    .iter()
-                                    .any(|cw| cw == old_row.upcast_ref::<gtk4::Widget>())
-                                {
-                                    old_row.set_child(None::<&gtk4::Widget>);
-                                }
-                                list.remove(&old_row);
-                            }
-                            for cw in child_widgets {
-                                let row = wrap_list_box_row(cw);
-                                list.append(&row);
-                                row_wrappers.push(row);
-                            }
-                        }
-                        *row_keys.borrow_mut() = new_keys.clone();
-                        if let Some(sel) = node
-                            .control_state
-                            .as_ref()
-                            .and_then(FyreControlState::as_first_selection)
-                            .or_else(|| node.attr("selection"))
-                            && let Some(pos) = new_keys.iter().position(|k| k == sel)
-                            && let Some(row) = row_wrappers.get(pos)
-                            && list.selected_row().as_ref() != Some(row)
-                        {
-                            list.select_row(Some(row));
-                        }
+            "List" | "LazyVStack" => {
+                if let NodeDynamicState::VirtualList {
+                    ref model,
+                    ref selection,
+                    ref row_keys,
+                    ref row_node_ids,
+                    ref mut last_rows,
+                    ref mut last_subtree_sig,
+                } = mounted.dynamic
+                {
+                    let new_sig = compute_virtual_subtree_sig(store, node);
+                    if new_sig != *last_subtree_sig {
+                        let new_rows = collect_virtual_list_rows(store, node);
+                        sync_virtual_list_model(model, row_keys, row_node_ids, last_rows, new_rows);
+                        *last_subtree_sig = new_sig;
                     }
+                    sync_virtual_selection(node, selection, row_keys);
                 }
             }
             "Table" => {
-                if let Some(grid) = mounted.widget.downcast_ref::<gtk4::Grid>()
-                    && let NodeDynamicState::Table {
-                        ref mut header_widgets,
-                        ref mut col_titles,
-                        ref mut row_cells,
-                    } = mounted.dynamic
+                if let NodeDynamicState::Table {
+                    ref header_box,
+                    ref model,
+                    ref selection,
+                    ref row_keys,
+                    ref row_node_ids,
+                    ref mut col_titles,
+                    ref mut last_rows,
+                    ref mut last_subtree_sig,
+                } = mounted.dynamic
                 {
-                    let desired_cols = collect_table_column_titles(store, node);
-                    let desired_rows = collect_table_row_cells(store, node);
-                    if *col_titles != desired_cols || *row_cells != desired_rows {
-                        for hw in header_widgets.drain(..) {
-                            grid.remove(&hw);
+                    let new_sig = compute_virtual_subtree_sig(store, node);
+                    if new_sig != *last_subtree_sig {
+                        let desired_cols = collect_table_column_titles(store, node);
+                        if *col_titles != desired_cols {
+                            while let Some(c) = header_box.first_child() {
+                                header_box.remove(&c);
+                            }
+                            *col_titles =
+                                self.populate_table_header_box(header_box, store, node);
                         }
-                        while let Some(c) = grid.first_child() {
-                            grid.remove(&c);
-                        }
-                        let (new_headers, new_cols, new_rows) =
-                            self.populate_table_grid(grid, store, node);
-                        *header_widgets = new_headers;
-                        *col_titles = new_cols;
-                        *row_cells = new_rows;
+                        let new_rows = collect_virtual_table_rows(store, node);
+                        sync_virtual_list_model(model, row_keys, row_node_ids, last_rows, new_rows);
+                        *last_subtree_sig = new_sig;
                     }
+                    sync_virtual_selection(node, selection, row_keys);
                 }
             }
             "DisclosureGroup" => {
@@ -2878,7 +3027,7 @@ impl FyreGtkReconciler {
                     let expanded = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_checked)
+                        .and_then(FyreControlState::as_bool)
                         .unwrap_or_else(|| {
                             safe.explicit_bool("isExpanded", safe.presence_bool("expanded"))
                         });
@@ -2903,7 +3052,12 @@ impl FyreGtkReconciler {
             }
             "Modal" => {
                 if let Some(modal_box) = mounted.widget.downcast_ref::<gtk4::Box>() {
-                    modal_box.set_visible(safe.explicit_bool("open", true));
+                    let is_open = if node.attr("is-presented").is_some() {
+                        safe.explicit_bool("is-presented", false)
+                    } else {
+                        safe.explicit_bool("open", true)
+                    };
+                    modal_box.set_visible(is_open);
                     update_modal_header(node, &mut mounted.header_labels);
                     reconcile_box_children(modal_box, &mounted.header_labels, child_widgets);
                 }
@@ -2993,7 +3147,7 @@ impl FyreGtkReconciler {
                     let checked = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_checked)
+                        .and_then(FyreControlState::as_bool)
                         .unwrap_or_else(|| safe.presence_bool("checked"));
                     if cb.is_active() != checked {
                         cb.set_active(checked);
@@ -3021,7 +3175,7 @@ impl FyreGtkReconciler {
                     let val = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_numeric)
+                        .and_then(FyreControlState::as_number)
                         .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
                         .clamp(min_v, max_v);
                     if (scale.value() - val).abs() > 1e-6 {
@@ -3047,7 +3201,7 @@ impl FyreGtkReconciler {
                     let val = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_numeric)
+                        .and_then(FyreControlState::as_number)
                         .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
                         .clamp(min_v, max_v);
                     if (spin.value() - val).abs() > 1e-6 {
@@ -3068,7 +3222,7 @@ impl FyreGtkReconciler {
                     if let Some(sel) = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_first_selection)
+                        .and_then(FyreControlState::as_selection)
                         .or_else(|| node.attr("selection"))
                         && let Some(idx) = new_opts.iter().position(|o| o == sel)
                     {
@@ -3083,15 +3237,15 @@ impl FyreGtkReconciler {
             "TextField" => {
                 if let Some(entry) = mounted.widget.downcast_ref::<gtk4::Entry>() {
                     entry.set_placeholder_text(node.attr("placeholder"));
-                    let val = node
-                        .control_state
-                        .as_ref()
-                        .and_then(FyreControlState::as_text)
-                        .or_else(|| node.attr("value"))
-                        .unwrap_or("");
-                    if entry.text().as_str() != val {
-                        let pos = entry.position();
-                        entry.set_text(val);
+                    let fallback = node.attr("value").unwrap_or("");
+                    if let Some((val, sel_start_utf16)) = self.reconcile_text_draft(node, fallback)
+                        && entry.text().as_str() != val
+                    {
+                        let pos = sel_start_utf16.map_or_else(
+                            || entry.position(),
+                            |u16_off| utf16_offset_to_char_pos(&val, u16_off),
+                        );
+                        entry.set_text(&val);
                         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                         let max_pos = val.chars().count() as i32;
                         entry.set_position(pos.clamp(0, max_pos));
@@ -3102,46 +3256,39 @@ impl FyreGtkReconciler {
                 if let Some(pw) = mounted.widget.downcast_ref::<gtk4::PasswordEntry>() {
                     pw.set_show_peek_icon(safe.explicit_bool("showPeekIcon", true));
                     pw.set_placeholder_text(node.attr("placeholder"));
-                    let val = node
-                        .control_state
-                        .as_ref()
-                        .and_then(FyreControlState::as_text)
-                        .or_else(|| node.attr("value"))
-                        .unwrap_or("");
-                    if pw.text().as_str() != val {
-                        pw.set_text(val);
+                    let fallback = node.attr("value").unwrap_or("");
+                    if let Some((val, _)) = self.reconcile_text_draft(node, fallback)
+                        && pw.text().as_str() != val
+                    {
+                        pw.set_text(&val);
                     }
                 }
             }
             "TextEditor" => {
                 if let Some(tv) = mounted.widget.downcast_ref::<gtk4::TextView>() {
-                    let val = node
-                        .control_state
-                        .as_ref()
-                        .and_then(FyreControlState::as_text)
-                        .or_else(|| node.attr("value"))
+                    let fallback = node
+                        .attr("value")
                         .map(str::to_owned)
                         .unwrap_or_else(|| store.text_content(node.id));
-                    let buf = tv.buffer();
-                    let cur = buf.text(&buf.start_iter(), &buf.end_iter(), false);
-                    if cur.as_str() != val {
-                        buf.set_text(&val);
+                    if let Some((val, _)) = self.reconcile_text_draft(node, &fallback) {
+                        let buf = tv.buffer();
+                        let cur = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+                        if cur.as_str() != val {
+                            buf.set_text(&val);
+                        }
                     }
                 }
             }
             "SearchBar" => {
                 if let Some(se) = mounted.widget.downcast_ref::<gtk4::SearchEntry>() {
                     se.set_placeholder_text(node.attr("placeholder"));
-                    let val = node
-                        .control_state
-                        .as_ref()
-                        .and_then(FyreControlState::as_text)
-                        .or_else(|| node.attr("value"))
-                        .unwrap_or("");
-                    if se.text().as_str() != val {
-                        se.set_text(val);
+                    let fallback = node.attr("value").unwrap_or("");
+                    if let Some((val, _)) = self.reconcile_text_draft(node, fallback)
+                        && se.text().as_str() != val
+                    {
+                        se.set_text(&val);
                         if let NodeDynamicState::SearchBar { ref last_emitted } = mounted.dynamic {
-                            *last_emitted.borrow_mut() = val.to_owned();
+                            *last_emitted.borrow_mut() = val;
                         }
                     }
                 }
@@ -3151,7 +3298,7 @@ impl FyreGtkReconciler {
                     let color_str = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_color)
+                        .and_then(control_state_as_color)
                         .or_else(|| node.attr("value"))
                         .unwrap_or("#3584e4");
                     if let Ok(rgba) = gdk::RGBA::parse(color_str)
@@ -3179,7 +3326,7 @@ impl FyreGtkReconciler {
                     let val = node
                         .control_state
                         .as_ref()
-                        .and_then(FyreControlState::as_numeric)
+                        .and_then(FyreControlState::as_number)
                         .unwrap_or_else(|| safe.finite_f64("value", min_v, &mut attr_diags))
                         .clamp(min_v, max_v);
                     lb.set_value(val);
@@ -3255,22 +3402,46 @@ impl FyreGtkReconciler {
         self.diagnostics.extend(attr_diags);
     }
 
-    fn populate_table_grid(
+    fn reconcile_text_draft(
+        &self,
+        node: &FyreNode,
+        fallback_value: &str,
+    ) -> Option<(String, Option<i32>)> {
+        let mut drafts = self.emitter.text_drafts.borrow_mut();
+        let draft = drafts
+            .entry(node.id)
+            .or_insert_with(|| FyreTextDraftState::new(fallback_value));
+        if let Some(ref state) = node.control_state {
+            match draft.reconcile_server_state(state, node.acknowledged_edit_revision) {
+                DraftReconcileAction::ApplyAuthoritative => {
+                    let val = state.as_text().unwrap_or(fallback_value).to_owned();
+                    let sel_start = match state {
+                        FyreControlState::Text { selection_start, .. } => *selection_start,
+                        _ => None,
+                    };
+                    Some((val, sel_start))
+                }
+                DraftReconcileAction::IgnoreStaleEcho
+                | DraftReconcileAction::PreserveCursorAndIme => None,
+            }
+        } else {
+            draft.draft_text = fallback_value.to_owned();
+            Some((fallback_value.to_owned(), None))
+        }
+    }
+
+    fn populate_table_header_box(
         &mut self,
-        grid: &gtk4::Grid,
+        header_box: &gtk4::Box,
         store: &FyreNodeStore,
         node: &FyreNode,
-    ) -> (Vec<gtk4::Widget>, Vec<String>, Vec<Vec<FyreNodeId>>) {
-        let mut header_widgets = Vec::new();
+    ) -> Vec<String> {
         let mut col_titles = Vec::new();
-        let mut row_cells = Vec::new();
-        let mut col_idx = 0i32;
-        let mut row_idx = 1i32;
-
+        let mut col_count = 0usize;
         for &cid in &node.child_ids {
             let Some(child) = store.node(cid) else { continue };
             if child.tag == "TableColumn" {
-                if col_idx >= 16 {
+                if col_count >= 16 {
                     self.diagnostics.push(
                         FyreDiagnostic::warning(
                             diag_codes::VIEW_CONSTRAINT,
@@ -3284,26 +3455,13 @@ impl FyreGtkReconciler {
                 let hdr = gtk4::Label::new(Some(&title));
                 hdr.add_css_class("heading");
                 hdr.set_xalign(0.0);
-                grid.attach(&hdr, col_idx, 0, 1, 1);
-                header_widgets.push(hdr.upcast());
+                hdr.set_hexpand(true);
+                header_box.append(&hdr);
                 col_titles.push(title);
-                col_idx += 1;
-            } else if child.tag == "TableRow" {
-                let mut cells = Vec::new();
-                for (c_i, &cell_id) in child.child_ids.iter().enumerate() {
-                    if let Some(cm) = self.nodes.get(&cell_id) {
-                        let cw = &cm.widget;
-                        detach_from_parent(cw);
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                        grid.attach(cw, c_i as i32, row_idx, 1, 1);
-                        cells.push(cell_id);
-                    }
-                }
-                row_cells.push(cells);
-                row_idx += 1;
+                col_count += 1;
             }
         }
-        (header_widgets, col_titles, row_cells)
+        col_titles
     }
 
     fn populate_async_image_box(
@@ -3374,7 +3532,9 @@ impl FyreGtkReconciler {
         let mut desired_classes = vec![scoped_class];
         if let Some(raw_cls) = node.attr("class") {
             for c in raw_cls.split_whitespace() {
-                if !desired_classes.iter().any(|x| x == c) {
+                if crate::modifiers::is_safe_css_class(c)
+                    && !desired_classes.iter().any(|x| x == c)
+                {
                     desired_classes.push(c.to_owned());
                 }
             }
@@ -3396,17 +3556,21 @@ impl FyreGtkReconciler {
         }
         mounted.applied_classes = desired_classes;
 
-        // Scoped CSS update (dirty-tracked!)
+        // Incremental per-node scoped GTK 4 CssProvider update (NEVER reloads entire app stylesheet!)
         let css_rule = style.compile_scoped_css(node.id);
         let prev_css = self.node_css.get(&node.id).map(String::as_str).unwrap_or("");
         if css_rule != prev_css {
             if css_rule.is_empty() {
                 self.node_css.remove(&node.id);
+                self.remove_node_css_provider(node.id);
             } else {
+                self.update_node_css_provider(node.id, &css_rule);
                 self.node_css.insert(node.id, css_rule);
             }
-            self.css_dirty = true;
         }
+
+        // One-way `sheet` / `full_screen_cover` modifier presentation (`SPEC.md` §11.1 — ZERO $binding!)
+        self.reconcile_modal_modifier(store, node, style);
 
         // Direct layout properties
         if let Some(m) = style.margin_top {
@@ -3680,19 +3844,102 @@ impl FyreGtkReconciler {
         }
     }
 
+    fn reconcile_modal_modifier(
+        &mut self,
+        store: &FyreNodeStore,
+        node: &FyreNode,
+        style: &ResolvedGtkStyle,
+    ) {
+        let Some(ref spec) = style.modal_presentation else {
+            if let Some(dlg) = self.modal_dialogs.remove(&node.id)
+                && dlg.parent().is_some()
+            {
+                dlg.close();
+            }
+            return;
+        };
+
+        if spec.is_presented {
+            if !self.modal_dialogs.contains_key(&node.id) {
+                let dlg = adw::Dialog::builder()
+                    .follows_content_size(!spec.full_screen)
+                    .build();
+                if spec.full_screen {
+                    dlg.set_content_width(1280);
+                    dlg.set_content_height(800);
+                }
+                let content = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+                content.set_margin_top(16);
+                content.set_margin_bottom(16);
+                content.set_margin_start(16);
+                content.set_margin_end(16);
+                if let Some(title) = node.attr("title") {
+                    dlg.set_title(title);
+                }
+                let body_text = spec
+                    .slot
+                    .as_deref()
+                    .and_then(|slot_name| find_slot_child(store, node, slot_name))
+                    .map(|sid| store.text_content(sid))
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if spec.full_screen {
+                            "Full Screen Cover".to_owned()
+                        } else {
+                            "Sheet".to_owned()
+                        }
+                    });
+                let lbl = gtk4::Label::new(Some(&body_text));
+                lbl.set_wrap(true);
+                lbl.set_xalign(0.0);
+                content.append(&lbl);
+                dlg.set_child(Some(&content));
+
+                let emitter = self.emitter.clone();
+                let nid = node.id;
+                dlg.connect_closed(move |_| {
+                    emitter.emit(GtkReconcilerEvent::Input(FyreInputEvent::CustomEvent {
+                        node_id: nid,
+                        name: "dismiss".to_owned(),
+                        detail_json: None,
+                    }));
+                });
+
+                if let Some(win) = find_active_mapped_window() {
+                    dlg.present(Some(&win));
+                }
+                self.modal_dialogs.insert(node.id, dlg);
+            }
+        } else if let Some(dlg) = self.modal_dialogs.remove(&node.id)
+            && dlg.parent().is_some()
+        {
+            dlg.close();
+        }
+    }
+
     /// Publishes live bounding frames & scroll metrics from `widget.compute_bounds()` into
-    /// `GeometrySnapshot` in deterministic pre-order (`SPEC.md` §3.6 & §10.4).
+    /// `GeometrySnapshot` in deterministic pre-order (`SPEC.md` §3.6 & §10.4) using an O(N)
+    /// bottom-up text content pass.
     pub fn sync_geometry(&self, store: &FyreNodeStore, geometry: &GeometrySnapshot) {
+        let all_texts = store.compute_all_text_contents(&self.paint_order);
+        self.sync_geometry_with_texts(&all_texts, geometry);
+    }
+
+    fn sync_geometry_with_texts(
+        &self,
+        all_texts: &HashMap<FyreNodeId, String>,
+        geometry: &GeometrySnapshot,
+    ) {
         geometry.reset();
         for (z_idx, &nid) in self.paint_order.iter().enumerate() {
             let Some(mounted) = self.nodes.get(&nid) else { continue };
-            let txt = store.text_content(nid);
+            let txt = all_texts.get(&nid).map_or("", String::as_str);
             publish_widget_geometry(
                 &self.root_container,
                 nid,
                 &mounted.widget,
                 z_idx,
-                &txt,
+                txt,
                 geometry,
             );
         }
@@ -3700,7 +3947,7 @@ impl FyreGtkReconciler {
 
     fn schedule_post_layout_sync(
         &self,
-        store: &FyreNodeStore,
+        precomputed_texts: Option<&HashMap<FyreNodeId, String>>,
         scroll_commands: &[PendingScrollCommand],
         geometry_arc: Option<Arc<GeometrySnapshot>>,
     ) {
@@ -3716,10 +3963,14 @@ impl FyreGtkReconciler {
             entries.reserve(self.paint_order.len());
             for &nid in &self.paint_order {
                 if let Some(m) = self.nodes.get(&nid) {
+                    let txt = precomputed_texts
+                        .and_then(|map| map.get(&nid))
+                        .cloned()
+                        .unwrap_or_default();
                     entries.push(DeferredGeometryEntry {
                         node_id: nid,
                         widget: m.widget.clone(),
-                        text: store.text_content(nid),
+                        text: txt,
                     });
                 }
             }
@@ -3815,7 +4066,7 @@ impl Drop for FyreGtkReconciler {
         if gtk4::is_initialized_main_thread()
             && let Some(display) = gdk::Display::default()
         {
-            gtk4::style_context_remove_provider_for_display(&display, &self.css_provider);
+            gtk4::style_context_remove_provider_for_display(&display, &self.base_css_provider);
         }
     }
 }
@@ -3932,6 +4183,8 @@ fn detach_mounted_children(mounted: &MountedNode) {
         while let Some(c) = lb.first_child() {
             lb.remove(&c);
         }
+    } else if let Some(lv) = mounted.widget.downcast_ref::<gtk4::ListView>() {
+        lv.set_model(None::<&gtk4::SelectionModel>);
     } else if let Some(fb) = mounted.widget.downcast_ref::<gtk4::FlowBox>() {
         while let Some(c) = fb.first_child() {
             fb.remove(&c);
@@ -3986,12 +4239,14 @@ fn is_interactive_tag(tag: &str) -> bool {
             | "Menu"
             | "Popover"
             | "List"
+            | "LazyVStack"
+            | "Table"
             | "TabView"
     )
 }
 
-/// Diffs & reorders children of a `gtk4::Box` in place without unparenting or touching unchanged
-/// sibling widgets — preserving keyboard focus, cursor position, and open popovers.
+/// Diffs & reorders children of a `gtk4::Box` in O(N) time without unparenting or touching
+/// unchanged sibling widgets — preserving keyboard focus, cursor position, and open popovers.
 fn reconcile_box_children(
     container: &gtk4::Box,
     header_labels: &[gtk4::Widget],
@@ -4001,12 +4256,13 @@ fn reconcile_box_children(
         .iter()
         .chain(desired_children.iter())
         .collect();
+    let desired_set: HashSet<gtk4::Widget> = desired.iter().copied().cloned().collect();
 
-    // 1. Remove any current child that is no longer in `desired`
+    // 1. Remove any current child that is no longer in `desired` (O(1) lookup via HashSet)
     let mut cur = container.first_child();
     while let Some(child) = cur {
         let next = child.next_sibling();
-        if !desired.contains(&&child) {
+        if !desired_set.contains(&child) {
             container.remove(&child);
         }
         cur = next;
@@ -4047,11 +4303,12 @@ fn reconcile_overlay_children(overlay: &gtk4::Overlay, desired_children: &[gtk4:
     } else {
         &[]
     };
+    let desired_overlay_set: HashSet<gtk4::Widget> = desired_overlays.iter().cloned().collect();
     let mut cur = overlay.first_child();
     while let Some(child) = cur {
         let next = child.next_sibling();
         let is_base = base.is_some_and(|b| b == &child);
-        if !is_base && !desired_overlays.iter().any(|o| o == &child) {
+        if !is_base && !desired_overlay_set.contains(&child) {
             overlay.remove_overlay(&child);
         }
         cur = next;
@@ -4199,7 +4456,7 @@ fn apply_menu_button_chrome(menu_btn: &gtk4::MenuButton, node: &FyreNode) {
 fn read_toggle_checked(node: &FyreNode, safe: &SafeAttributes<'_>) -> bool {
     node.control_state
         .as_ref()
-        .and_then(FyreControlState::as_checked)
+        .and_then(FyreControlState::as_bool)
         .unwrap_or_else(|| {
             if node.attr("isOn").is_some() {
                 safe.explicit_bool("isOn", false)
@@ -4209,6 +4466,33 @@ fn read_toggle_checked(node: &FyreNode, safe: &SafeAttributes<'_>) -> bool {
                 safe.presence_bool("active")
             }
         })
+}
+
+fn control_state_as_color(state: &FyreControlState) -> Option<&str> {
+    match state {
+        FyreControlState::Color(c) => Some(c.as_str()),
+        _ => None,
+    }
+}
+
+fn control_state_as_date(state: &FyreControlState) -> Option<&str> {
+    match state {
+        FyreControlState::Date(d) => Some(d.as_str()),
+        _ => None,
+    }
+}
+
+fn char_offset_to_utf8_byte(text: &str, char_offset: usize) -> usize {
+    text.char_indices()
+        .nth(char_offset)
+        .map_or(text.len(), |(byte_idx, _)| byte_idx)
+}
+
+fn utf16_offset_to_char_pos(text: &str, utf16_offset: i32) -> i32 {
+    let byte_off = utf16_offset_to_utf8_byte(text, utf16_offset);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let chars = text[..byte_off].chars().count() as i32;
+    chars
 }
 
 fn parse_picker_options(node: &FyreNode) -> Vec<String> {
@@ -4224,13 +4508,13 @@ fn parse_picker_options(node: &FyreNode) -> Vec<String> {
 
 fn resolve_link_url(safe: &SafeAttributes<'_>, diags: &mut Vec<FyreDiagnostic>) -> Option<String> {
     if safe.raw("destination").is_some() {
-        return safe.safe_url("destination", false, diags);
+        return safe.safe_url_for_context("destination", UrlContext::Link, diags);
     }
     if safe.raw("href").is_some() {
-        return safe.safe_url("href", false, diags);
+        return safe.safe_url_for_context("href", UrlContext::Link, diags);
     }
     if safe.raw("uri").is_some() {
-        return safe.safe_url("uri", false, diags);
+        return safe.safe_url_for_context("uri", UrlContext::Link, diags);
     }
     None
 }
@@ -4261,7 +4545,7 @@ fn sync_calendar_date(cal: &gtk4::Calendar, node: &FyreNode) {
     let raw = node
         .control_state
         .as_ref()
-        .and_then(FyreControlState::as_date)
+        .and_then(control_state_as_date)
         .or_else(|| node.attr("value"))
         .or_else(|| node.attr("date"));
     let Some(iso) = raw else { return };
@@ -4291,7 +4575,7 @@ fn apply_progress_view(
         let raw = node
             .control_state
             .as_ref()
-            .and_then(FyreControlState::as_numeric)
+            .and_then(FyreControlState::as_number)
             .unwrap_or_else(|| safe.non_negative_f64("value", 0.0, diags));
         pb.set_fraction((raw / total).clamp(0.0, 1.0));
     }
@@ -4347,6 +4631,18 @@ fn normalize_cursor_name(raw: &str) -> &str {
     }
 }
 
+fn find_active_mapped_window() -> Option<gtk4::Window> {
+    for w in gtk4::Window::list_toplevels() {
+        if let Ok(win) = w.downcast::<gtk4::Window>()
+            && win.is_visible()
+            && win.is_mapped()
+        {
+            return Some(win);
+        }
+    }
+    None
+}
+
 fn list_row_key(store: &FyreNodeStore, cid: FyreNodeId, idx: usize) -> String {
     store
         .node(cid)
@@ -4355,14 +4651,313 @@ fn list_row_key(store: &FyreNodeStore, cid: FyreNodeId, idx: usize) -> String {
         .unwrap_or_else(|| idx.to_string())
 }
 
-fn wrap_list_box_row(cw: &gtk4::Widget) -> gtk4::ListBoxRow {
-    detach_from_parent(cw);
-    if let Ok(existing_row) = cw.clone().downcast::<gtk4::ListBoxRow>() {
-        existing_row
-    } else {
-        let row = gtk4::ListBoxRow::new();
-        row.set_child(Some(cw));
-        row
+/// Computes a fast O(children) version hash for virtualized `<List>`, `<LazyVStack>`, `<Table>`
+/// containers so `gio::ListStore` only diffs when the container or its rows actually changed.
+fn compute_virtual_subtree_sig(store: &FyreNodeStore, node: &FyreNode) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ node.version;
+    for &cid in &node.child_ids {
+        if let Some(child) = store.node(cid) {
+            h = h.wrapping_mul(0x0000_0100_0000_01b3) ^ child.id.0 ^ child.version;
+            for &gcid in &child.child_ids {
+                if let Some(gc) = store.node(gcid) {
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3) ^ gc.version;
+                }
+            }
+        }
+    }
+    h
+}
+
+fn collect_virtual_list_rows(store: &FyreNodeStore, node: &FyreNode) -> Vec<VirtualRowData> {
+    let mut out = Vec::with_capacity(node.child_ids.len());
+    for (idx, &cid) in node.child_ids.iter().enumerate() {
+        let Some(child) = store.node(cid) else { continue };
+        if is_invisible_head_node(child) {
+            continue;
+        }
+        if child.kind == FyreNodeKind::Text && child.text.trim().is_empty() {
+            continue;
+        }
+        let key = list_row_key(store, cid, idx);
+        let title = child
+            .attr("title")
+            .or_else(|| child.attr("label"))
+            .or_else(|| child.attr("text"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let t = store.text_content(cid);
+                let trimmed = t.trim();
+                if trimmed.is_empty() {
+                    format!("<{}#{}>", child.tag, cid.0)
+                } else {
+                    trimmed.to_owned()
+                }
+            });
+        let subtitle = child
+            .attr("subtitle")
+            .or_else(|| child.attr("description"))
+            .map(str::to_owned);
+        let icon = child
+            .attr("icon")
+            .or_else(|| child.attr("iconName"))
+            .map(str::to_owned);
+        out.push(VirtualRowData {
+            node_id: cid,
+            key,
+            title,
+            subtitle,
+            icon,
+            cells: Vec::new(),
+            is_table_row: false,
+        });
+    }
+    out
+}
+
+fn collect_virtual_table_rows(store: &FyreNodeStore, node: &FyreNode) -> Vec<VirtualRowData> {
+    let mut out = Vec::new();
+    let mut row_idx = 0usize;
+    for &cid in &node.child_ids {
+        let Some(row) = store.node(cid) else { continue };
+        if row.tag != "TableRow" {
+            continue;
+        }
+        let key = row
+            .attr("id")
+            .map(str::to_owned)
+            .unwrap_or_else(|| row_idx.to_string());
+        let cells: Vec<String> = row
+            .child_ids
+            .iter()
+            .take(16)
+            .map(|&cell_id| {
+                store
+                    .node(cell_id)
+                    .and_then(|c| c.attr("text").or_else(|| c.attr("title")).map(str::to_owned))
+                    .unwrap_or_else(|| store.text_content(cell_id).trim().to_owned())
+            })
+            .collect();
+        let title = cells.first().cloned().unwrap_or_default();
+        out.push(VirtualRowData {
+            node_id: cid,
+            key,
+            title,
+            subtitle: None,
+            icon: None,
+            cells,
+            is_table_row: true,
+        });
+        row_idx += 1;
+    }
+    out
+}
+
+struct VirtualListParts {
+    list_view: gtk4::ListView,
+    model: gio::ListStore,
+    selection: gtk4::SingleSelection,
+    row_keys: Rc<RefCell<Vec<String>>>,
+    row_node_ids: Rc<RefCell<Vec<FyreNodeId>>>,
+}
+
+/// Builds a true virtualized `gtk4::ListView` backed by `gio::ListStore` + `gtk4::SingleSelection`
+/// + `gtk4::SignalListItemFactory` so 10,000+ rows only instantiate visible row widgets!
+fn build_virtual_list_view(
+    node: &FyreNode,
+    rows: &[VirtualRowData],
+    emitter: &EventEmitter,
+    is_table: bool,
+) -> VirtualListParts {
+    let model = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let boxed: Vec<glib::BoxedAnyObject> = rows
+        .iter()
+        .cloned()
+        .map(glib::BoxedAnyObject::new)
+        .collect();
+    if !boxed.is_empty() {
+        model.splice(0, 0, &boxed);
+    }
+
+    let selection = gtk4::SingleSelection::new(Some(model.clone()));
+    selection.set_autoselect(false);
+    selection.set_can_unselect(true);
+
+    let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+    let node_ids: Vec<FyreNodeId> = rows.iter().map(|r| r.node_id).collect();
+    let row_keys = Rc::new(RefCell::new(keys));
+    let row_node_ids = Rc::new(RefCell::new(node_ids));
+
+    sync_virtual_selection(node, &selection, &row_keys);
+
+    // Wire selection changes strictly upward via `EditControl::Selection`
+    if node.attr("selectionMode").unwrap_or("single") != "none" {
+        let keys_c = Rc::clone(&row_keys);
+        let emitter_c = emitter.clone();
+        let nid = node.id;
+        selection.connect_selected_notify(move |sel| {
+            let pos = sel.selected();
+            if pos != gtk4::INVALID_LIST_POSITION
+                && let Some(key) = keys_c.borrow().get(pos as usize).cloned()
+            {
+                emitter_c.emit_edit_control(nid, FyreControlState::single_selection(key));
+            }
+        });
+    }
+
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(move |_, item| {
+        if let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() {
+            let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            row_box.set_margin_top(6);
+            row_box.set_margin_bottom(6);
+            row_box.set_margin_start(10);
+            row_box.set_margin_end(10);
+            if !is_table {
+                let icon = gtk4::Image::new();
+                icon.set_visible(false);
+                let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                text_col.set_hexpand(true);
+                let title = gtk4::Label::new(None);
+                title.set_xalign(0.0);
+                title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                let subtitle = gtk4::Label::new(None);
+                subtitle.set_xalign(0.0);
+                subtitle.add_css_class("dim-label");
+                subtitle.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                subtitle.set_visible(false);
+                text_col.append(&title);
+                text_col.append(&subtitle);
+                row_box.append(&icon);
+                row_box.append(&text_col);
+            }
+            list_item.set_child(Some(&row_box));
+        }
+    });
+
+    factory.connect_bind(move |_, item| {
+        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(obj) = list_item
+            .item()
+            .and_then(|o| o.downcast::<glib::BoxedAnyObject>().ok())
+        else {
+            return;
+        };
+        let data: std::cell::Ref<'_, VirtualRowData> = obj.borrow();
+        let Some(row_box) = list_item
+            .child()
+            .and_then(|w| w.downcast::<gtk4::Box>().ok())
+        else {
+            return;
+        };
+
+        if data.is_table_row {
+            while let Some(c) = row_box.first_child() {
+                row_box.remove(&c);
+            }
+            for cell_text in &data.cells {
+                let lbl = gtk4::Label::new(Some(cell_text));
+                lbl.set_xalign(0.0);
+                lbl.set_hexpand(true);
+                lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                row_box.append(&lbl);
+            }
+        } else if let Some(icon_w) = row_box
+            .first_child()
+            .and_then(|w| w.downcast::<gtk4::Image>().ok())
+            && let Some(text_col) = icon_w
+                .next_sibling()
+                .and_then(|w| w.downcast::<gtk4::Box>().ok())
+        {
+            if let Some(ref ic) = data.icon {
+                icon_w.set_icon_name(Some(ic));
+                icon_w.set_visible(true);
+            } else {
+                icon_w.set_visible(false);
+            }
+            if let Some(title_lbl) = text_col
+                .first_child()
+                .and_then(|w| w.downcast::<gtk4::Label>().ok())
+            {
+                title_lbl.set_text(&data.title);
+                if let Some(sub_lbl) = title_lbl
+                    .next_sibling()
+                    .and_then(|w| w.downcast::<gtk4::Label>().ok())
+                {
+                    if let Some(ref sub) = data.subtitle {
+                        sub_lbl.set_text(sub);
+                        sub_lbl.set_visible(true);
+                    } else {
+                        sub_lbl.set_visible(false);
+                    }
+                }
+            }
+        }
+    });
+
+    let list_view = gtk4::ListView::new(Some(selection.clone()), Some(factory));
+    list_view.set_single_click_activate(false);
+    {
+        let ids_c = Rc::clone(&row_node_ids);
+        let emitter_c = emitter.clone();
+        list_view.connect_activate(move |_, pos| {
+            if let Some(&row_nid) = ids_c.borrow().get(pos as usize) {
+                emitter_c.emit(GtkReconcilerEvent::Input(FyreInputEvent::Activate {
+                    node_id: row_nid,
+                }));
+            }
+        });
+    }
+
+    VirtualListParts {
+        list_view,
+        model,
+        selection,
+        row_keys,
+        row_node_ids,
+    }
+}
+
+fn sync_virtual_list_model(
+    model: &gio::ListStore,
+    row_keys: &Rc<RefCell<Vec<String>>>,
+    row_node_ids: &Rc<RefCell<Vec<FyreNodeId>>>,
+    last_rows: &mut Vec<VirtualRowData>,
+    new_rows: Vec<VirtualRowData>,
+) {
+    if *last_rows == new_rows {
+        return;
+    }
+    *row_keys.borrow_mut() = new_rows.iter().map(|r| r.key.clone()).collect();
+    *row_node_ids.borrow_mut() = new_rows.iter().map(|r| r.node_id).collect();
+    let boxed: Vec<glib::BoxedAnyObject> = new_rows
+        .iter()
+        .cloned()
+        .map(glib::BoxedAnyObject::new)
+        .collect();
+    let old_len = model.n_items();
+    model.splice(0, old_len, &boxed);
+    *last_rows = new_rows;
+}
+
+fn sync_virtual_selection(
+    node: &FyreNode,
+    selection: &gtk4::SingleSelection,
+    row_keys: &Rc<RefCell<Vec<String>>>,
+) {
+    if let Some(sel) = node
+        .control_state
+        .as_ref()
+        .and_then(FyreControlState::as_selection)
+        .or_else(|| node.attr("selection"))
+        && let Some(pos) = row_keys.borrow().iter().position(|k| k == sel)
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let target = pos as u32;
+        if selection.selected() != target {
+            selection.set_selected(target);
+        }
     }
 }
 
@@ -4373,15 +4968,6 @@ fn collect_table_column_titles(store: &FyreNodeStore, node: &FyreNode) -> Vec<St
         .filter(|c| c.tag == "TableColumn")
         .take(16)
         .map(|c| c.attr("title").unwrap_or("").to_owned())
-        .collect()
-}
-
-fn collect_table_row_cells(store: &FyreNodeStore, node: &FyreNode) -> Vec<Vec<FyreNodeId>> {
-    node.child_ids
-        .iter()
-        .filter_map(|&cid| store.node(cid))
-        .filter(|c| c.tag == "TableRow")
-        .map(|r| r.child_ids.clone())
         .collect()
 }
 

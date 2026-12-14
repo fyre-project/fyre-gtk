@@ -8,9 +8,9 @@
 
 # Fyre GTK (`fyre-gtk`)
 
-A native **GTK 4 + Libadwaita** client runtime in Rust for **View Markup Language 2.0 (`text/gtk+vml`)** and **View Style Sheets 1.0 (`text/gtk+vss` & `text/vss`)**, powered by the shared Zig **`crane-mock` `v0.2.0`** engine.
+A native **GTK 4 + Libadwaita** client runtime in Rust for **View Markup Language 2.1 (`text/gtk+vml`)** and **View Style Sheets 1.1 (`text/gtk+vss` & `text/vss`)**, powered by the shared hardened **`fyre-bridge` `v0.3.0`** crate and shared Zig **`crane-mock` `v0.3.0`** engine.
 
-Fyre GTK translates server-driven VML trees, atomic `RenderCommit` batches, and VSS 1.0 Core stylesheets into live native GTK 4 and Libadwaita widgets (`gtk4::Box`, `adw::Clamp`, `adw::HeaderBar`, `adw::PreferencesGroup`, `adw::ActionRow`, `adw::SwitchRow`, `adw::ExpanderRow`, `adw::StatusPage`, `adw::Banner`, `adw::NavigationSplitView`, `adw::AlertDialog`, `gtk4::CssProvider`, and `gtk4::Accessible` WAI-ARIA) across GNOME Wayland, Linux X11, Mobile Linux (Phosh), and macOS Quartz.
+Fyre GTK translates server-driven VML trees, atomic `RenderCommit` batches, and VSS 1.1 Core stylesheets into live native GTK 4 and Libadwaita widgets (`gtk4::Box`, `gtk4::ListView` virtualization backed by `gio::ListStore` + `SignalListItemFactory`, `adw::Clamp`, `adw::HeaderBar`, `adw::PreferencesGroup`, `adw::ActionRow`, `adw::SwitchRow`, `adw::ExpanderRow`, `adw::StatusPage`, `adw::Banner`, `adw::NavigationSplitView`, `adw::AlertDialog`, per-node scoped `gtk4::CssProvider`, and `gtk4::Accessible` WAI-ARIA) across GNOME Wayland, Linux X11, Mobile Linux (Phosh), and macOS Quartz.
 
 ## Media Types & Canonical Dialect
 
@@ -20,14 +20,14 @@ Fyre GTK translates server-driven VML trees, atomic `RenderCommit` batches, and 
 | **VML Media Type** | `text/gtk+vml` (legacy parse alias `application/gtk+vml`) |
 | **VSS Media Type** | `text/gtk+vss` (shared token sheet `text/vss`) |
 | **Doctype** | `<!doctype gtk+vml>` (or `<!doctype vml>`) |
-| **Accept Header** | `Accept: text/gtk+vml; target=gnome; compositor=wayland; theme=adwaita-dark; accent-color=blue; scale=2; width=1280; height=800; color-scheme=dark; contrast=standard; reduced-motion=false; input=pointer; locale=en-US; dir=ltr; os=linux` |
+| **Accept Header** | `Accept: text/gtk+vml; target=linux; os=6.12; input=pointer; color-scheme=dark; contrast=standard; reduced-motion=false; locale=en-US; dir=ltr; scale=1; width=1280; height=800; compositor=wayland; theme=adwaita-dark; accent-color=#3584e4` |
 
 ## Four-Layer Architecture
 
 | Layer | Crate(s) | Purpose |
 | --- | --- | --- |
-| **Layer 1** | `crates/fyre-bridge` | Zero external crate dependencies (`std` + vendored `libcrane_mock.a` FFI only). Iterative `FYRE_WIRE_V1` (`0x46595201`) codec (2,000+ depth & DAG rejection), all 13 `RenderOp`s, all 8 `ControlState`s, all 8 `InputEvent`s, all 7 Host Events, `DialectManifest`, `DevToolsOptions`/`DevToolsInfo`, all 14 `GeometrySnapshot` bindings, SHA-256 Tier-2 lifecycle disk cache, `LocalVmlMockHost`, and `ProgrammaticMockHost`. |
-| **Layer 2** | `crates/fyre-gtk` | Native GTK 4 (`0.10.3`, `v4_14`) + Libadwaita (`0.8.1`, `v1_6`) runtime: `FyreEngine`, `FyreTabSession`, `FyreNodeStore`, 60+ PascalCase `FyreElementRegistry` + immutable boot `DialectManifest`, 512-LRU DoS-bounded `GtkModifierEngine` + VSS §11 + lock-free `@supports` probe, `FyreGtkReconciler` + `gtk4::CssProvider`, 13-attribute WAI-ARIA `gtk4::Accessible`, `NavigationCoordinator`, 16-entry frozen snapshots, `FyreDeepLinkRouter`, 64 KiB `FyreRestorableSessionState`, `FyreFontRegistry`, `FyreImageLoader`, Tier-A privacy-safe capabilities (`fyre.clipboard`, `fyre.filePicker`, `fyre.share`), and debug-only (`#[cfg(debug_assertions)]`) `FyreDevToolsServer` + overlays. |
+| **Layer 1** | `fyre-bridge` (`v0.3.0`, shared crate) | Zero external crate dependencies (`std` + vendored `libcrane_mock.a` `v0.3.0` FFI only). Bounded iterative `FYRE_WIRE_V1` (`0x46595201`) codec (2,000+ depth & DAG rejection), strictly unidirectional 7 `InputEvent`s (`0..=6`), transactional `NodeStore` with undo-log rollback and `u64::MAX -> 1` sequence wraparound, all 14 `RenderOp`s, all 8 `ControlState`s, origin-keyed SHA-256 Tier-2 lifecycle disk cache, `sanitize_url`, `sanitize_font_extension`, and debug-only `devtools_guard`. |
+| **Layer 2** | `crates/fyre-gtk` | Native GTK 4 (`0.10.3`, `v4_14`) + Libadwaita (`0.8.1`, `v1_6`) runtime: `FyreEngine`, `FyreTabSession`, `FyreNodeStore`, 60+ PascalCase `FyreElementRegistry` + immutable boot `DialectManifest`, 512-LRU DoS-bounded & CSS-injection-hardened `GtkModifierEngine` + VSS §11 + lock-free `@supports` probe, `FyreGtkReconciler` with per-node `gtk4::CssProvider` and `gtk4::ListView` virtualization (`<List>`, `<LazyVStack>`, `<Table>`), 13-attribute WAI-ARIA `gtk4::Accessible`, `NavigationCoordinator`, 16-entry frozen snapshots, `FyreDeepLinkRouter`, 64 KiB `FyreRestorableSessionState`, `FyreFontRegistry`, `FyreImageLoader` (`<= 4096×4096` pre-decode guard), Tier-A privacy-safe capabilities (`fyre.clipboard`, `fyre.filePicker`, `fyre.share`), and debug-only (`#[cfg(debug_assertions)]`) Bearer-authenticated `FyreDevToolsServer` + overlays. |
 | **Layer 3** | `crates/fyre-location`, `crates/fyre-motion`, `crates/fyre-notifications` | Separate opt-in privacy-isolated crates (`fyre.geolocation`, `fyre.motion`, `fyre.notifications`) depending ONLY on `fyre-bridge`. **Never** linked by `fyre-gtk`, `fyre-showcase-kit`, `fyre-showcase-app`, or `fyre_starter`. |
 | **Layer 4** | `crates/fyre-showcase-kit`, `crates/fyre-showcase-app`, `crates/fyre-gtk/examples/fyre_starter.rs` | Complete 16-route GTK 4 + Libadwaita showcase with bundled `fyre-mark.svg`, 3-tab syntax-highlighted Source Inspector (`VML`, `gtk.vss`, `tokens.vss`) + Copy button, `--route` / `--inspector` / `--check` / `--bench` flags, and minimal standalone `fyre_starter` example. |
 
@@ -80,8 +80,11 @@ Fyre GTK translates server-driven VML trees, atomic `RenderCommit` batches, and 
 # Full Release build, performance benchmark, privacy isolation audit & nm symbol audit
 ./scripts/benchmark.sh
 
-# Refresh vendored crane-mock v0.2.0 static libraries
+# Refresh vendored crane-mock v0.3.0 static libraries (with SHA256SUMS verification)
 ./scripts/sync-crane-mock.sh
+
+# Run fyre-tck conformance adapter
+./scripts/run-tck-adapter.sh
 ```
 
 ## Specifications & Ecosystem

@@ -8,15 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fyre_bridge::{
-    FyreClientProfile, FyreControlState, FyreDialogKind, FyreDialogRequest, FyreInputEvent,
+    FyreControlState, FyreDialogKind, FyreDialogRequest, FyreInputEvent,
     FyreLifecyclePresentation, FyreLifecycleTemplateTier, FyreNodeId, FyreScrollAnchor,
-    FyreSubtreeNode, FyreTabId, LocalVmlMockHost, RenderCommit, RenderOp, VSS_MEDIA_TYPE,
-    diag_codes,
+    FyreSubtreeNode, FyreTabId, LocalVmlMockHost, RenderCommit, RenderOp, diag_codes,
 };
 use fyre_gtk::{
     FetchedResource, FyreEngine, FyreGtkReconciler, FyreImageResourceFetcher,
     FyreLifecycleOverlayHost, GtkReconcilerEvent, OfflineLifecycleContext, PendingScrollCommand,
-    build_gtk_alert_dialog,
+    VSS_MEDIA_TYPE, build_gtk_alert_dialog, gtk_profile_gnome_wayland_dark,
 };
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -31,6 +30,20 @@ fn pump_gtk_main_context(ms: u64) {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+fn pump_until_allocated(win: &gtk4::Window, max_ms: u64) {
+    let ctx = glib::MainContext::default();
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    while Instant::now() < deadline {
+        if !ctx.iteration(false) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if win.width() > 0 && win.height() > 0 {
+            break;
+        }
+    }
+    pump_gtk_main_context(50);
 }
 
 fn main() {
@@ -51,14 +64,19 @@ fn main() {
     test_wai_aria_13_attributes_and_relations();
     test_fault_isolation_and_unknown_tag_fallback();
     test_lifecycle_context_and_offline_button_actions();
+    test_10000_row_listview_virtualization();
+    test_one_way_sheet_modal_and_upward_dismiss();
+    test_per_node_scoped_css_providers();
     #[cfg(debug_assertions)]
     test_debug_overlays();
+    #[cfg(debug_assertions)]
+    test_devtools_stop_no_deadlock_on_gtk_main_thread();
 
     println!("gtk_widget_reconciler: ALL main-thread GTK 4 + Libadwaita widget tests PASSED!");
 }
 
 fn test_rich_gtk4_and_libadwaita_widget_reconciliation() {
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::gnome_wayland_dark());
+    let mut host = LocalVmlMockHost::new(gtk_profile_gnome_wayland_dark());
     host.register_stylesheet(
         "/styles/test.vss",
         VSS_MEDIA_TYPE,
@@ -188,8 +206,9 @@ fn test_rich_gtk4_and_libadwaita_widget_reconciliation() {
         e,
         GtkReconcilerEvent::Input(fyre_bridge::FyreInputEvent::EditControl {
             node_id,
-            state: FyreControlState::Text { value, .. }
-        }) if *node_id == tf_id && value == "Grace"
+            state: FyreControlState::Text { value, .. },
+            edit_revision,
+        }) if *node_id == tf_id && value == "Grace" && *edit_revision >= 1
     )));
 
     // Verify GeometrySnapshot populated and ZERO GTK 4 CSS parsing warnings!
@@ -203,12 +222,12 @@ fn test_rich_gtk4_and_libadwaita_widget_reconciliation() {
 }
 
 fn test_incremental_widget_identity_controls_and_zero_css_warnings() {
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::gnome_wayland_dark());
+    let mut host = LocalVmlMockHost::new(gtk_profile_gnome_wayland_dark());
     host.register_stylesheet(
         "/styles/inc.vss",
         VSS_MEDIA_TYPE,
         r#"
-        body {
+        :root {
             padding(16);
         }
         .centered-box {
@@ -307,7 +326,7 @@ fn test_incremental_widget_identity_controls_and_zero_css_warnings() {
     };
 
     reconcile_frame(&engine, &mut reconciler, false);
-    pump_gtk_main_context(120);
+    pump_until_allocated(&win, 800);
 
     // 1. ZERO invalid GTK 4 CSS warnings!
     assert!(
@@ -316,7 +335,7 @@ fn test_incremental_widget_identity_controls_and_zero_css_warnings() {
         reconciler.css_parse_errors()
     );
     let css = reconciler.compiled_css();
-    assert!(css.contains("padding: 16px;"), "<body> padding(16) missing from CSS: {css}");
+    assert!(css.contains("padding: 16px;"), ":root padding(16) missing from CSS: {css}");
     assert!(!css.contains("max-width:"), "invalid GTK CSS max-width emitted: {css}");
     assert!(!css.contains("max-height:"), "invalid GTK CSS max-height emitted: {css}");
     assert!(!css.contains("text-align:"), "invalid GTK CSS text-align emitted: {css}");
@@ -435,8 +454,9 @@ fn test_incremental_widget_identity_controls_and_zero_css_warnings() {
             e,
             GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
                 node_id,
-                state: FyreControlState::Text { value, .. }
-            }) if *node_id == search_id && value == "wayland"
+                state: FyreControlState::Text { value, .. },
+                edit_revision,
+            }) if *node_id == search_id && value == "wayland" && *edit_revision >= 1
         )),
         "SearchBar must emit immediate EditControl on connect_changed: {search_evs:?}"
     );
@@ -459,8 +479,9 @@ fn test_incremental_widget_identity_controls_and_zero_css_warnings() {
             e,
             GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
                 node_id,
-                state: FyreControlState::Date(d)
-            }) if *node_id == date_id && d == "2025-07-04"
+                state: FyreControlState::Date(d),
+                edit_revision,
+            }) if *node_id == date_id && d == "2025-07-04" && *edit_revision >= 1
         )),
         "DatePicker must emit EditControl::Date: {date_evs:?}"
     );
@@ -480,30 +501,38 @@ fn test_incremental_widget_identity_controls_and_zero_css_warnings() {
     disc.set_expanded(false);
     let scale = slider_w1.downcast_ref::<gtk4::Scale>().unwrap();
     scale.set_value(82.0);
-    let list = list_w1.downcast_ref::<gtk4::ListBox>().unwrap();
-    let row1 = list.row_at_index(1).expect("row 1");
-    list.select_row(Some(&row1));
+    let list = list_w1.downcast_ref::<gtk4::ListView>().expect("virtualized gtk4::ListView");
+    let sel_model = list
+        .model()
+        .expect("ListView model")
+        .downcast::<gtk4::SingleSelection>()
+        .expect("SingleSelection");
+    assert_eq!(sel_model.n_items(), 2);
+    sel_model.set_selected(1);
 
     let ctrl_evs = reconciler.drain_events();
     assert!(ctrl_evs.iter().any(|e| matches!(
         e,
         GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
             node_id,
-            state: FyreControlState::Checked(false)
+            state: FyreControlState::Checked(false),
+            ..
         }) if *node_id == exp_row_id
     )));
     assert!(ctrl_evs.iter().any(|e| matches!(
         e,
         GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
             node_id,
-            state: FyreControlState::Checked(false)
+            state: FyreControlState::Checked(false),
+            ..
         }) if *node_id == disc_id
     )));
     assert!(ctrl_evs.iter().any(|e| matches!(
         e,
         GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
             node_id,
-            state: FyreControlState::Selection(sel)
+            state: FyreControlState::Selection(sel),
+            ..
         }) if *node_id == list_id && sel.first().map(String::as_str) == Some("row-1")
     )));
     for ev in ctrl_evs {
@@ -519,7 +548,7 @@ fn test_incremental_widget_identity_controls_and_zero_css_warnings() {
     assert_eq!(reconciler.widget(slider_id).unwrap(), &slider_w1);
     assert!((scale.value() - 82.0).abs() < 1e-6);
     assert_eq!(reconciler.widget(list_id).unwrap(), &list_w1);
-    assert_eq!(list.selected_row().as_ref(), Some(&row1));
+    assert_eq!(sel_model.selected(), 1);
 
     // ---- Frame 6: Incremental SetText + InsertSubtree + RemoveNode + reduced_motion Spinner ----
     let text_child_id = engine
@@ -730,7 +759,7 @@ fn test_aria_live_announce_never_spams_on_unchanged_reconcile() {
                 sequence: 1,
                 timestamp_ns: 0,
                 style_table: Vec::new(),
-                ops: vec![RenderOp::ResetDocument { root }],
+                ops: vec![RenderOp::ReplaceRoot { root }],
                 diagnostics: Vec::new(),
             })
             .applied
@@ -873,7 +902,7 @@ fn test_2000_depth_iterative_reconcile_and_drop() {
                 sequence: 1,
                 timestamp_ns: 0,
                 style_table: Vec::new(),
-                ops: vec![RenderOp::ResetDocument { root }],
+                ops: vec![RenderOp::ReplaceRoot { root }],
                 diagnostics: Vec::new(),
             })
             .applied
@@ -1001,7 +1030,7 @@ fn test_lifecycle_context_and_offline_button_actions() {
         sequence: 1,
         timestamp_ns: 0,
         style_table: Vec::new(),
-        ops: vec![RenderOp::ResetDocument { root }],
+        ops: vec![RenderOp::ReplaceRoot { root }],
         diagnostics: Vec::new(),
     };
     assert!(store.apply_commit(&commit).applied);
@@ -1054,4 +1083,283 @@ fn test_debug_overlays() {
     );
     hl_ov.highlight(Some(FyreNodeId(1)), "Button", &geom);
     assert!(hl_ov.widget().is_visible());
+}
+
+fn test_10000_row_listview_virtualization() {
+    // Construct a 10,000-row <List>, 10,000-row <LazyVStack>, and 500-row <Table>
+    let mut next_id = 10u64;
+    let mut make_rows = |count: usize, prefix: &str| -> Vec<FyreSubtreeNode> {
+        let mut rows = Vec::with_capacity(count);
+        for i in 0..count {
+            let id = next_id;
+            next_id += 1;
+            rows.push(
+                FyreSubtreeNode::element(FyreNodeId(id), "ActionRow")
+                    .with_attr("id", format!("{prefix}-{i}"))
+                    .with_attr("title", format!("Item #{i}")),
+            );
+        }
+        rows
+    };
+
+    let list_rows = make_rows(10_000, "row");
+    let lazy_rows = make_rows(10_000, "lazy");
+    let mut table_rows = Vec::with_capacity(500);
+    for i in 0..500 {
+        let row_id = next_id;
+        let cell_id = next_id + 1;
+        next_id += 2;
+        table_rows.push(
+            FyreSubtreeNode::element(FyreNodeId(row_id), "TableRow")
+                .with_attr("id", format!("tbl-{i}"))
+                .with_children(vec![
+                    FyreSubtreeNode::element(FyreNodeId(cell_id), "TableCell")
+                        .with_attr("text", format!("Cell #{i}")),
+                ]),
+        );
+    }
+
+    let root = FyreSubtreeNode::element(FyreNodeId(1), "VStack").with_children(vec![
+        FyreSubtreeNode::element(FyreNodeId(2), "List")
+            .with_attr("selectionMode", "single")
+            .with_children(list_rows),
+        FyreSubtreeNode::element(FyreNodeId(3), "LazyVStack")
+            .with_attr("selectionMode", "single")
+            .with_children(lazy_rows),
+        FyreSubtreeNode::element(FyreNodeId(4), "Table")
+            .with_attr("selectionMode", "single")
+            .with_children(table_rows),
+    ]);
+
+    let mut store = fyre_gtk::FyreNodeStore::new();
+    assert!(
+        store
+            .apply_commit(&RenderCommit {
+                tab_id: FyreTabId(1),
+                sequence: 1,
+                timestamp_ns: 0,
+                style_table: Vec::new(),
+                ops: vec![RenderOp::ReplaceRoot { root }],
+                diagnostics: Vec::new(),
+            })
+            .applied
+    );
+    assert_eq!(store.node_count(), 21_004);
+
+    let reg = Arc::new(fyre_gtk::FyreElementRegistry::new());
+    let loader = Arc::new(fyre_gtk::FyreImageLoader::new());
+    let mut rec = FyreGtkReconciler::new(reg, loader);
+
+    let t0 = Instant::now();
+    rec.reconcile(&store, &[], false, None, None);
+    let elapsed = t0.elapsed();
+
+    // Virtualization invariant: ONLY the 4 container widgets (VStack + List + LazyVStack + Table)
+    // are instantiated in `rec.nodes`, NEVER 20,500 eager GTK row widgets!
+    assert_eq!(
+        rec.widget_count(),
+        4,
+        "virtualized ListView must NOT eagerly mount 20,500 row widgets!"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "virtualized 20,500-row reconcile took too long: {elapsed:?}"
+    );
+
+    let lv = rec
+        .widget(FyreNodeId(2))
+        .unwrap()
+        .downcast_ref::<gtk4::ListView>()
+        .expect("<List> must use gtk4::ListView");
+    let sel = lv
+        .model()
+        .unwrap()
+        .downcast::<gtk4::SingleSelection>()
+        .expect("SingleSelection model");
+    assert_eq!(sel.n_items(), 10_000);
+
+    let lazy_lv = rec
+        .widget(FyreNodeId(3))
+        .unwrap()
+        .downcast_ref::<gtk4::ListView>()
+        .expect("<LazyVStack> must use gtk4::ListView");
+    assert_eq!(lazy_lv.model().unwrap().n_items(), 10_000);
+
+    let tbl_box = rec
+        .widget(FyreNodeId(4))
+        .unwrap()
+        .downcast_ref::<gtk4::Box>()
+        .expect("<Table> container box");
+    let tbl_lv = tbl_box
+        .last_child()
+        .expect("<Table> ListView child")
+        .downcast::<gtk4::ListView>()
+        .expect("<Table> must use virtualized gtk4::ListView");
+    assert_eq!(tbl_lv.model().unwrap().n_items(), 500);
+
+    // Selecting row 5,432 emits unidirectional EditControl::Selection(["row-5432"])
+    sel.set_selected(5_432);
+    let evs = rec.drain_events();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        GtkReconcilerEvent::Input(FyreInputEvent::EditControl {
+            node_id,
+            state: FyreControlState::Selection(keys),
+            edit_revision,
+        }) if *node_id == FyreNodeId(2)
+            && keys.first().map(String::as_str) == Some("row-5432")
+            && *edit_revision >= 1
+    )));
+}
+
+fn test_one_way_sheet_modal_and_upward_dismiss() {
+    let mut host = LocalVmlMockHost::new(gtk_profile_gnome_wayland_dark());
+    host.register_static_route(
+        "/sheet",
+        r#"<!doctype gtk+vml>
+        <vml><body>
+          <VStack id="host-stack"
+                  is-presented="true"
+                  title="Sheet Title"
+                  style="sheet(attr(is-presented, type(boolean), false), :content)">
+            <Text>Main Body</Text>
+            <VStack template="content"><Text>Sheet Body</Text></VStack>
+          </VStack>
+        </body></vml>"#,
+    );
+    let mut engine = FyreEngine::new(host);
+    engine.start().expect("start");
+    let tab = engine.open_tab(Some("https://test.fyre.local/sheet"));
+
+    let mut rec = FyreGtkReconciler::new(
+        Arc::clone(engine.registry()),
+        Arc::clone(engine.image_loader()),
+    );
+    let sess = engine.session(tab).unwrap();
+    let host_id = sess.store.find_by_xml_id("host-stack").expect("host-stack");
+    rec.reconcile(&sess.store, &[], false, None, None);
+
+    let dlg = rec
+        .modal_dialog(host_id)
+        .expect("one-way sheet(attr(is-presented)) must create adw::Dialog")
+        .clone();
+    assert_eq!(dlg.title().as_str(), "Sheet Title");
+
+    // Emit the Libadwaita dialog "closed" signal (as when user clicks close or presses Escape)
+    dlg.emit_by_name::<()>("closed", &[]);
+    let evs = rec.drain_events();
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            GtkReconcilerEvent::Input(FyreInputEvent::CustomEvent {
+                node_id,
+                name,
+                ..
+            }) if *node_id == host_id && name == "dismiss"
+        )),
+        "closing one-way sheet dialog MUST emit upward 'dismiss' CustomEvent: {evs:?}"
+    );
+    // Strict unidirectional invariant: DOM attribute `is-presented` MUST remain untouched locally!
+    assert_eq!(
+        sess.store.node(host_id).unwrap().attr("is-presented"),
+        Some("true"),
+        "DOM attribute MUST NEVER be mutated locally on dialog close!"
+    );
+}
+
+fn test_per_node_scoped_css_providers() {
+    let mut store = fyre_gtk::FyreNodeStore::new();
+    let root = FyreSubtreeNode::element(FyreNodeId(1), "VStack").with_children(vec![
+        FyreSubtreeNode::element(FyreNodeId(2), "Card").with_attr("style", "background(#283040)"),
+        FyreSubtreeNode::element(FyreNodeId(3), "Text")
+            .with_children(vec![FyreSubtreeNode::text(FyreNodeId(4), "Plain")]),
+    ]);
+    assert!(
+        store
+            .apply_commit(&RenderCommit {
+                tab_id: FyreTabId(1),
+                sequence: 1,
+                timestamp_ns: 0,
+                style_table: Vec::new(),
+                ops: vec![RenderOp::ReplaceRoot { root }],
+                diagnostics: Vec::new(),
+            })
+            .applied
+    );
+
+    let reg = Arc::new(fyre_gtk::FyreElementRegistry::new());
+    let loader = Arc::new(fyre_gtk::FyreImageLoader::new());
+    let mut rec = FyreGtkReconciler::new(reg, loader);
+    rec.reconcile(&store, &[], false, None, None);
+    assert_eq!(
+        rec.scoped_css_provider_count(),
+        1,
+        "only styled node 2 should hold a scoped CssProvider"
+    );
+
+    // Removing styled node 2 cleans up its scoped CssProvider immediately
+    assert!(
+        store
+            .apply_commit(&RenderCommit {
+                tab_id: FyreTabId(1),
+                sequence: 2,
+                timestamp_ns: 0,
+                style_table: Vec::new(),
+                ops: vec![RenderOp::RemoveNode { node_id: FyreNodeId(2) }],
+                diagnostics: Vec::new(),
+            })
+            .applied
+    );
+    rec.reconcile(&store, &[], false, None, None);
+    assert_eq!(rec.scoped_css_provider_count(), 0, "removed node CssProvider must be cleaned up");
+}
+
+#[cfg(debug_assertions)]
+fn test_devtools_stop_no_deadlock_on_gtk_main_thread() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut engine = FyreEngine::new(LocalVmlMockHost::default());
+    engine.start().expect("start");
+    let info = engine
+        .start_devtools(&fyre_bridge::FyreDevToolsOptions {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 0,
+            enable_mcp: true,
+            mcp_port: 0,
+        })
+        .expect("start devtools");
+    let token = engine
+        .devtools_server()
+        .expect("devtools server")
+        .bearer_token()
+        .to_owned();
+    let port = info.port;
+
+    // Fire a concurrent capability invocation (which dispatches onto GTK main context)
+    // while the GTK main thread calls `stop_devtools()` — MUST NOT deadlock!
+    let client_thread = std::thread::spawn(move || {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fyre.invokeCapability","arguments":{"capability":"fyre.haptics","method":"trigger","argsJson":"{\"style\":\"light\"}"}}}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(10));
+    let t0 = Instant::now();
+    engine.stop_devtools();
+    let stop_elapsed = t0.elapsed();
+    let _ = client_thread.join();
+
+    assert!(
+        stop_elapsed < Duration::from_secs(2),
+        "DevToolsServer::stop() on GTK main thread took too long / deadlocked: {stop_elapsed:?}"
+    );
 }

@@ -2,7 +2,17 @@
 //!
 //! **CRITICAL RELEASE HARDENING GATE:** This entire module is compiled strictly under
 //! `#[cfg(debug_assertions)]` so ZERO symbols for `FyreDevToolsServer`,
-//! `FyreDiagnosticsOverlay`, or `FyreNodeHighlightOverlay` ever appear in Release binaries!
+//! `FyreDiagnosticsOverlay`, `FyreNodeHighlightOverlay`, or `devtools_guard` ever appear
+//! in Release binaries!
+//!
+//! Security & Reliability Guarantees:
+//! - Enforces `fyre_bridge::devtools_guard::DevToolsSecurityGuard`:
+//!   - Loopback-only binding (`127.0.0.1` / `::1`; rejects `0.0.0.0`, LAN IPs)
+//!   - 256-bit OS-CSPRNG Bearer token (`401 Unauthorized` on missing/wrong token)
+//!   - Cross-origin `Origin` & DNS-rebinding `Host` rejection (`403 Forbidden`)
+//! - Bounded full-body HTTP reader (`Content-Length` loop capped at 1 MiB)
+//! - Deadlock-free `stop()` safe to call from the GTK main thread even while a worker
+//!   request is queued on `glib::MainContext::default().invoke(...)`!
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -10,8 +20,9 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use fyre_bridge::devtools_guard::{DevToolsHttpRejection, DevToolsSecurityGuard};
 use fyre_bridge::{
     FyreCapabilityRegistry, FyreDevToolsInfo, FyreDevToolsOptions, FyreDiagnostic, FyreNodeId,
     FyreTabId, GeometrySnapshot, JsonValue, diag_codes, write_json_string,
@@ -19,6 +30,9 @@ use fyre_bridge::{
 use gtk4::prelude::*;
 
 use crate::registry::FyreElementRegistry;
+
+const MAX_DEVTOOLS_HEADER_BYTES: usize = 16 * 1024;
+const MAX_DEVTOOLS_BODY_BYTES: usize = 1024 * 1024;
 
 /// Shared live inspection state served over [`FyreDevToolsServer`].
 #[derive(Default)]
@@ -35,12 +49,15 @@ pub struct DevToolsSnapshot {
 
 /// Debug-only local loopback HTTP / JSON-RPC 2.0 / MCP inspection server exposing all 7
 /// normative Fyre MCP tools (`fyre.getManifest`, `fyre.getTree`, `fyre.getGeometry`,
-/// `fyre.getDiagnostics`, `fyre.highlightNode`, `fyre.invokeCapability`, `fyre.invokeFunction`).
+/// `fyre.getDiagnostics`, `fyre.highlightNode`, `fyre.invokeCapability`, `fyre.invokeFunction`),
+/// protected by [`DevToolsSecurityGuard`].
 pub struct FyreDevToolsServer {
     addr: SocketAddr,
     info: FyreDevToolsInfo,
+    guard: DevToolsSecurityGuard,
     state: Arc<RwLock<DevToolsSnapshot>>,
     running: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -49,7 +66,16 @@ impl std::fmt::Debug for FyreDevToolsServer {
         f.debug_struct("FyreDevToolsServer")
             .field("addr", &self.addr)
             .field("info", &self.info)
+            .field("guard", &self.guard)
             .finish()
+    }
+}
+
+struct ExitFlagGuard(Arc<AtomicBool>);
+
+impl Drop for ExitFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -66,10 +92,18 @@ impl FyreDevToolsServer {
         } else {
             options.host.trim()
         };
-        let listener = TcpListener::bind((bind_host, options.port)).map_err(|err| {
+
+        // 1. Validate strictly loopback bind & generate 256-bit OS-CSPRNG Bearer token BEFORE bind!
+        let mut guard = DevToolsSecurityGuard::new(bind_host, options.port)
+            .map_err(|err| err.to_diagnostic())?;
+
+        let listener = TcpListener::bind(guard.bind_addr()).map_err(|err| {
             FyreDiagnostic::warning(
                 diag_codes::DEVTOOLS_ERROR,
-                format!("Failed to bind FyreDevToolsServer on {bind_host}:{}: {err}", options.port),
+                format!(
+                    "Failed to bind FyreDevToolsServer on {}: {err}",
+                    guard.bind_addr()
+                ),
             )
             .with_hint("Use port = 0 for an ephemeral loopback port.")
         })?;
@@ -80,6 +114,7 @@ impl FyreDevToolsServer {
                 format!("Failed resolving local DevTools address: {err}"),
             )
         })?;
+        guard.set_bound_port(addr.port());
 
         host_info.active = true;
         host_info.port = addr.port();
@@ -104,27 +139,47 @@ impl FyreDevToolsServer {
             registry,
         }));
         let running = Arc::new(AtomicBool::new(true));
+        let exited = Arc::new(AtomicBool::new(false));
 
         let worker_state = Arc::clone(&state);
         let worker_running = Arc::clone(&running);
+        let worker_exited = Arc::clone(&exited);
+        let worker_guard = guard.clone();
         let worker = thread::spawn(move || {
-            while worker_running.load(Ordering::SeqCst) {
+            let _exit_flag = ExitFlagGuard(worker_exited);
+            while worker_running.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _peer)) => {
+                        if !worker_running.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                        handle_http_connection(&mut stream, &worker_state);
+                        handle_http_connection(
+                            &mut stream,
+                            &worker_state,
+                            &worker_guard,
+                            &worker_running,
+                        );
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
             }
         });
 
-        Ok(Self { addr, info: host_info, state, running, worker: Some(worker) })
+        Ok(Self {
+            addr,
+            info: host_info,
+            guard,
+            state,
+            running,
+            exited,
+            worker: Some(worker),
+        })
     }
 
     #[must_use]
@@ -135,6 +190,18 @@ impl FyreDevToolsServer {
     #[must_use]
     pub const fn info(&self) -> &FyreDevToolsInfo {
         &self.info
+    }
+
+    /// Returns the 256-bit OS-CSPRNG Bearer token required in `Authorization: Bearer <token>`.
+    #[must_use]
+    pub fn bearer_token(&self) -> &str {
+        self.guard.bearer_token()
+    }
+
+    /// Returns the active [`DevToolsSecurityGuard`].
+    #[must_use]
+    pub const fn security_guard(&self) -> &DevToolsSecurityGuard {
+        &self.guard
     }
 
     pub fn update_snapshot(
@@ -161,11 +228,32 @@ impl FyreDevToolsServer {
         }
     }
 
+    /// Stops the DevTools server cleanly without deadlocking the GTK main thread.
+    ///
+    /// If invoked on the GTK main thread while a worker request is waiting on a main-thread
+    /// dispatch (`glib::MainContext::default().invoke(...)`), pumps pending main-context events
+    /// briefly while the worker observes `running == false` and exits, then joins the thread.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
+        if !self.exited.load(Ordering::Acquire) {
+            // Best-effort non-blocking wakeup for any sleeping accept loop.
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(25));
+        }
+
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let on_gtk_main = gtk4::is_initialized_main_thread();
+            if on_gtk_main {
+                let ctx = gtk4::glib::MainContext::default();
+                let deadline = Instant::now() + Duration::from_millis(750);
+                while !self.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                    if !ctx.iteration(false) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+            if self.exited.load(Ordering::Acquire) || !on_gtk_main {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -215,7 +303,12 @@ impl FyreDiagnosticsOverlay {
 
         root.append(&revealer);
         root.append(&pill_button);
-        Self { root, pill_button, list_box, revealer }
+        Self {
+            root,
+            pill_button,
+            list_box,
+            revealer,
+        }
     }
 
     #[must_use]
@@ -280,8 +373,10 @@ impl FyreNodeHighlightOverlay {
             {
                 self.frame.set_margin_start(rect.x.max(0.0) as i32);
                 self.frame.set_margin_top(rect.y.max(0.0) as i32);
-                self.frame
-                    .set_size_request(rect.width.max(1.0) as i32, rect.height.max(1.0) as i32);
+                self.frame.set_size_request(
+                    rect.width.max(1.0) as i32,
+                    rect.height.max(1.0) as i32,
+                );
             }
             self.badge.set_text(&format!(
                 "<{tag}#{}> {:.0}x{:.0}",
@@ -300,20 +395,122 @@ impl Default for FyreNodeHighlightOverlay {
     }
 }
 
-fn handle_http_connection(stream: &mut TcpStream, state: &Arc<RwLock<DevToolsSnapshot>>) {
-    let mut buf = [0u8; 16_384];
-    let n = match stream.read(&mut buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let request_line = req.lines().next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
-    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b.trim());
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
 
-    let (status, resp_body) = match (method, path) {
+fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+
+    while header_end.is_none() {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&raw) {
+            header_end = Some(pos);
+            break;
+        }
+        if raw.len() > MAX_DEVTOOLS_HEADER_BYTES {
+            return None;
+        }
+    }
+
+    let hdr_end = header_end?;
+    let header_text = String::from_utf8_lossy(&raw[..hdr_end]);
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let path = parts.next()?.to_owned();
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_DEVTOOLS_BODY_BYTES {
+        return None;
+    }
+
+    let body_start = hdr_end + 4;
+    let mut body_bytes = if raw.len() > body_start {
+        raw[body_start..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    while body_bytes.len() < content_length {
+        let remaining = content_length - body_bytes.len();
+        let to_read = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    }
+    if body_bytes.len() > content_length && content_length > 0 {
+        body_bytes.truncate(content_length);
+    }
+
+    let body = String::from_utf8_lossy(&body_bytes).trim().to_owned();
+    Some(ParsedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn handle_http_connection(
+    stream: &mut TcpStream,
+    state: &Arc<RwLock<DevToolsSnapshot>>,
+    guard: &DevToolsSecurityGuard,
+    running: &Arc<AtomicBool>,
+) {
+    let Some(req) = read_http_request(stream) else {
+        return;
+    };
+
+    let auth = req.headers.get("authorization").map(String::as_str);
+    let origin = req.headers.get("origin").map(String::as_str);
+    let host = req.headers.get("host").map(String::as_str);
+
+    if let Err(rejection) = guard.authorize_request(auth, origin, host) {
+        let (status, body) = match rejection {
+            DevToolsHttpRejection::Unauthorized => (
+                "401 Unauthorized",
+                r#"{"error":"unauthorized","message":"Missing or invalid Authorization: Bearer token"}"#
+                    .to_owned(),
+            ),
+            DevToolsHttpRejection::ForbiddenCrossOrigin => (
+                "403 Forbidden",
+                r#"{"error":"forbidden_origin","message":"Cross-origin or non-loopback Host/Origin rejected"}"#
+                    .to_owned(),
+            ),
+        };
+        write_http_response(stream, status, &body);
+        return;
+    }
+
+    let (status, resp_body) = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/" | "/json") => {
             let info_json = state.read().map_or_else(
                 |_| "{}".to_owned(),
@@ -321,9 +518,18 @@ fn handle_http_connection(stream: &mut TcpStream, state: &Arc<RwLock<DevToolsSna
                     let mut m = BTreeMap::new();
                     m.insert("active".to_owned(), JsonValue::Bool(g.info.active));
                     m.insert("dialect".to_owned(), JsonValue::String("gtk".to_owned()));
-                    m.insert("inspectorUrl".to_owned(), JsonValue::String(g.info.inspector_url.clone()));
-                    m.insert("frontendUrl".to_owned(), JsonValue::String(g.info.frontend_url.clone()));
-                    m.insert("mcpUrl".to_owned(), JsonValue::String(g.info.mcp_url.clone()));
+                    m.insert(
+                        "inspectorUrl".to_owned(),
+                        JsonValue::String(g.info.inspector_url.clone()),
+                    );
+                    m.insert(
+                        "frontendUrl".to_owned(),
+                        JsonValue::String(g.info.frontend_url.clone()),
+                    );
+                    m.insert(
+                        "mcpUrl".to_owned(),
+                        JsonValue::String(g.info.mcp_url.clone()),
+                    );
                     m.insert("port".to_owned(), JsonValue::Number(f64::from(g.info.port)));
                     JsonValue::Object(m).to_json_string()
                 },
@@ -332,17 +538,27 @@ fn handle_http_connection(stream: &mut TcpStream, state: &Arc<RwLock<DevToolsSna
         }
         ("GET", "/manifest") => (
             "200 OK",
-            state.read().map(|g| g.manifest_json.clone()).unwrap_or_else(|_| "{}".to_owned()),
+            state
+                .read()
+                .map(|g| g.manifest_json.clone())
+                .unwrap_or_else(|_| "{}".to_owned()),
         ),
         ("GET", "/tree") => (
             "200 OK",
-            state.read().map(|g| g.tree_json.clone()).unwrap_or_else(|_| "{}".to_owned()),
+            state
+                .read()
+                .map(|g| g.tree_json.clone())
+                .unwrap_or_else(|_| "{}".to_owned()),
         ),
         ("GET", "/diagnostics") => ("200 OK", diagnostics_to_json(state)),
-        ("POST", "/rpc" | "/mcp") => ("200 OK", dispatch_json_rpc(body, state)),
-        _ => ("404 Not Found", "{\"error\":\"not found\"}".to_owned()),
+        ("POST", "/rpc" | "/mcp") => ("200 OK", dispatch_json_rpc(&req.body, state, running)),
+        _ => ("404 Not Found", r#"{"error":"not found"}"#.to_owned()),
     };
 
+    write_http_response(stream, status, &resp_body);
+}
+
+fn write_http_response(stream: &mut TcpStream, status: &str, resp_body: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
@@ -360,7 +576,7 @@ fn diagnostics_to_json(state: &Arc<RwLock<DevToolsSnapshot>>) -> String {
                 .map(|d| {
                     let mut obj = BTreeMap::new();
                     obj.insert("code".to_owned(), JsonValue::String(d.code.clone()));
-                    obj.insert("category".to_owned(), JsonValue::String(d.category.as_str().to_owned()));
+                    obj.insert("category".to_owned(), JsonValue::String(d.category.clone()));
                     obj.insert("message".to_owned(), JsonValue::String(d.message.clone()));
                     if let Some(nid) = d.node_id {
                         #[allow(clippy::cast_precision_loss)]
@@ -374,24 +590,39 @@ fn diagnostics_to_json(state: &Arc<RwLock<DevToolsSnapshot>>) -> String {
     JsonValue::Array(items).to_json_string()
 }
 
-fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> String {
+fn dispatch_json_rpc(
+    body: &str,
+    state: &Arc<RwLock<DevToolsSnapshot>>,
+    running: &Arc<AtomicBool>,
+) -> String {
     let Ok(parsed) = JsonValue::parse(body) else {
         return format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32700,\"message\":\"{}: invalid JSON-RPC payload\"}}}}",
             diag_codes::DEVTOOLS_ERROR
         );
     };
-    let id_json = parsed.get("id").map_or_else(|| "null".to_owned(), JsonValue::to_json_string);
-    let method = parsed.get("method").and_then(JsonValue::as_str).unwrap_or("");
+    let id_json = parsed
+        .get("id")
+        .map_or_else(|| "null".to_owned(), JsonValue::to_json_string);
+    let method = parsed
+        .get("method")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
     let params = parsed.get("params");
 
     match method {
         "fyre.getManifest" => {
-            let m = state.read().map(|g| g.manifest_json.clone()).unwrap_or_else(|_| "{}".into());
+            let m = state
+                .read()
+                .map(|g| g.manifest_json.clone())
+                .unwrap_or_else(|_| "{}".into());
             format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{m}}}")
         }
         "fyre.getTree" => {
-            let t = state.read().map(|g| g.tree_json.clone()).unwrap_or_else(|_| "{}".into());
+            let t = state
+                .read()
+                .map(|g| g.tree_json.clone())
+                .unwrap_or_else(|_| "{}".into());
             format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{t}}}")
         }
         "fyre.getDiagnostics" => {
@@ -407,7 +638,9 @@ fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> Strin
                 guard.highlighted_node = nid;
             }
             let out_nid = nid.map_or_else(|| "null".to_owned(), |id| id.0.to_string());
-            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{{\"highlightedNodeId\":{out_nid}}}}}")
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{{\"highlightedNodeId\":{out_nid}}}}}"
+            )
         }
         "fyre.getGeometry" => {
             let nid = params
@@ -445,22 +678,38 @@ fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> Strin
                 .map_or_else(|| "{}".to_owned(), JsonValue::to_json_string);
             let caps = state.read().ok().and_then(|g| g.capabilities.clone());
             let invoked = caps.map(|c| {
-                run_on_gtk_main_thread(move || c.invoke(&cap_id, &meth, &payload))
-                    .unwrap_or_else(|| Err("GTK main thread dispatch timed out".to_owned()))
+                run_on_gtk_main_thread(running, move || c.invoke(&cap_id, &meth, &payload))
+                    .unwrap_or_else(|| Err("GTK main thread dispatch timed out or shutting down".to_owned()))
             });
             match invoked {
-                Some(Ok(res)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{res}}}"),
+                Some(Ok(res)) => {
+                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{res}}}")
+                }
                 Some(Err(err)) => {
                     let mut msg = String::new();
                     write_json_string(&mut msg, &err);
-                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32000,\"message\":{msg}}}}}")
+                    format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32000,\"message\":{msg}}}}}"
+                    )
                 }
-                None => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32000,\"message\":\"no capability registry\"}}}}"),
+                None => format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32000,\"message\":\"no capability registry\"}}}}"
+                ),
             }
         }
         "fyre.invokeFunction" => {
-            let tab_id = FyreTabId(params.and_then(|p| p.get("tabId")).and_then(JsonValue::as_u64).unwrap_or(1));
-            let node_id = FyreNodeId(params.and_then(|p| p.get("nodeId")).and_then(JsonValue::as_u64).unwrap_or(1));
+            let tab_id = FyreTabId(
+                params
+                    .and_then(|p| p.get("tabId"))
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(1),
+            );
+            let node_id = FyreNodeId(
+                params
+                    .and_then(|p| p.get("nodeId"))
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(1),
+            );
             let fn_name = params
                 .and_then(|p| p.get("name"))
                 .and_then(JsonValue::as_str)
@@ -471,17 +720,27 @@ fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> Strin
                 .map_or_else(|| "{}".to_owned(), JsonValue::to_json_string);
             let reg = state.read().ok().and_then(|g| g.registry.clone());
             let invoked = reg.map(|r| {
-                run_on_gtk_main_thread(move || r.invoke_function(tab_id, node_id, &fn_name, &arg))
-                    .unwrap_or_else(|| Err("GTK main thread dispatch timed out".to_owned()))
+                run_on_gtk_main_thread(running, move || {
+                    r.invoke_function(tab_id, node_id, &fn_name, &arg)
+                })
+                .unwrap_or_else(|| {
+                    Err("GTK main thread dispatch timed out or shutting down".to_owned())
+                })
             });
             match invoked {
-                Some(Ok(res)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{res}}}"),
+                Some(Ok(res)) => {
+                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{res}}}")
+                }
                 Some(Err(err)) => {
                     let mut msg = String::new();
                     write_json_string(&mut msg, &err);
-                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32000,\"message\":{msg}}}}}")
+                    format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32000,\"message\":{msg}}}}}"
+                    )
                 }
-                None => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32000,\"message\":\"no registry\"}}}}"),
+                None => format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32000,\"message\":\"no registry\"}}}}"
+                ),
             }
         }
         "tools/list" => format!(
@@ -489,15 +748,20 @@ fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> Strin
         ),
         other => {
             let mut msg = String::new();
-            write_json_string(&mut msg, &format!("{}: unknown method '{other}'", diag_codes::DEVTOOLS_ERROR));
-            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32601,\"message\":{msg}}}}}")
+            write_json_string(
+                &mut msg,
+                &format!("{}: unknown method '{other}'", diag_codes::DEVTOOLS_ERROR),
+            );
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32601,\"message\":{msg}}}}}"
+            )
         }
     }
 }
 
 /// Runs `f` on the GTK main thread when GTK is initialized and the caller is on a background
-/// thread (e.g. `FyreDevToolsServer`'s TCP worker thread), preventing off-main-thread GTK UB.
-fn run_on_gtk_main_thread<T, F>(f: F) -> Option<T>
+/// thread, polling `running` in short slices so shutdown (`stop()`) NEVER deadlocks.
+fn run_on_gtk_main_thread<T, F>(running: &Arc<AtomicBool>, f: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -506,8 +770,19 @@ where
         return Some(f());
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let running_cb = Arc::clone(running);
     gtk4::glib::MainContext::default().invoke(move || {
-        let _ = tx.send(f());
+        if running_cb.load(Ordering::Acquire) {
+            let _ = tx.send(f());
+        }
     });
-    rx.recv_timeout(Duration::from_millis(500)).ok()
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while running.load(Ordering::Acquire) && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(v) => return Some(v),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
 }

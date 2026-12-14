@@ -1,6 +1,7 @@
 //! Case-sensitive GTK 4 + Libadwaita Element Registry (`FyreElementRegistry`) with:
-//! - 60+ built-in exact PascalCase elements (`SPEC.md` §3, §5, §7)
-//! - Rejection of the 8 exact lowercase reserved envelope tags (`FYRE-TAG-003`),
+//! - 60+ built-in exact PascalCase elements (`SPEC.md` §3, §5, §7), including virtualized
+//!   `<List>`, `<LazyVStack>`, and `<Table>`
+//! - Rejection of all 9 exact lowercase reserved envelope tags (`FYRE-TAG-004`),
 //!   while accepting PascalCase `<Link>` and `<Title>`
 //! - O(1) exact lookup (`FYRE-TAG-001`) + O(1) ASCII case-insensitive typo hint (`FYRE-TAG-002`)
 //! - Fault-isolated custom view builders (`register_view` & `register_throwing_view` with
@@ -13,17 +14,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreCapability, FyreCapabilityRegistry, FyreControlStateSchema, FyreDiagnostic,
-    FyreDialectCapabilities, FyreDialectManifest, FyreElementDefinitionSpec, FyreNodeId, FyreTabId,
-    RESERVED_ENVELOPE_TAGS, VML_MEDIA_TYPE, VSS_MEDIA_TYPE, diag_codes,
+    FyreCapabilityProvider, FyreCapabilityRegistry, FyreControlStateSchema, FyreDiagnostic,
+    FyreDialectCapabilities, FyreDialectManifest, FyreElementDefinitionSpec, FyreNodeId,
+    FyreTabId, diag_codes, validate_dialect_tag_name,
 };
 
 use crate::modifiers::{CustomModifierHandler, GtkModifierEngine};
 use crate::store::FyreNode;
+use crate::{FYRE_DIALECT, VML_MEDIA_TYPE, VSS_MEDIA_TYPE, gtk_default_dialect_capabilities};
 
 /// Custom native GTK widget builder closure (infallible).
-pub type GtkViewBuilder =
-    Arc<dyn Fn(&FyreNode, &[gtk4::Widget]) -> gtk4::Widget + Send + Sync>;
+pub type GtkViewBuilder = Arc<dyn Fn(&FyreNode, &[gtk4::Widget]) -> gtk4::Widget + Send + Sync>;
 
 /// Custom native GTK widget builder closure capable of returning an error (also panic-isolated).
 pub type GtkThrowingViewBuilder =
@@ -78,7 +79,7 @@ impl Default for FyreElementRegistry {
 }
 
 impl FyreElementRegistry {
-    /// Creates a new registry pre-populated with all 60+ built-in GTK 4 + Libadwaita elements.
+    /// Creates a new registry pre-populated with all built-in GTK 4 + Libadwaita elements.
     #[must_use]
     pub fn new() -> Self {
         let reg = Self {
@@ -121,27 +122,11 @@ impl FyreElementRegistry {
     }
 
     /// Validates that `tag_name` is a legal dialect Custom Element tag per `SPEC.md` §3.2–§3.4.
-    /// Rejects the 8 exact lowercase reserved envelope tags (`vml`, `head`, `body`, `script`,
-    /// `style`, `link`, `title`, `meta`) while accepting PascalCase `<Link>` & `<Title>`.
+    /// Rejects all 9 exact lowercase reserved envelope tags (`vml`, `head`, `body`, `script`,
+    /// `style`, `link`, `title`, `meta`, `template`) with `FYRE-TAG-004` while accepting
+    /// PascalCase `<Link>` & `<Title>`.
     pub fn validate_tag_name(tag_name: &str) -> Result<(), FyreDiagnostic> {
-        if tag_name.is_empty()
-            || tag_name.as_bytes()[0].is_ascii_digit()
-            || tag_name.bytes().any(|b| b <= 0x20 || b == 0x7F)
-        {
-            return Err(FyreDiagnostic::warning(
-                diag_codes::TAG_SLOT_OR_RESERVED,
-                format!("Invalid VML element tag name '{tag_name}'."),
-            ));
-        }
-        if RESERVED_ENVELOPE_TAGS.contains(&tag_name) {
-            return Err(FyreDiagnostic::warning(
-                diag_codes::TAG_SLOT_OR_RESERVED,
-                format!(
-                    "Cannot register reserved lowercase VML envelope tag '<{tag_name}>' (PascalCase tags like <Link> and <Title> are permitted)."
-                ),
-            ));
-        }
-        Ok(())
+        validate_dialect_tag_name(tag_name)
     }
 
     /// Registers a custom view builder before `FyreEngine::start()` (`SPEC.md` §3.5 & §7.1).
@@ -151,8 +136,7 @@ impl FyreElementRegistry {
         spec: Option<FyreElementDefinitionSpec>,
         builder: GtkViewBuilder,
     ) -> Result<(), FyreDiagnostic> {
-        let throwing: GtkThrowingViewBuilder =
-            Arc::new(move |node, kids| Ok(builder(node, kids)));
+        let throwing: GtkThrowingViewBuilder = Arc::new(move |node, kids| Ok(builder(node, kids)));
         self.register_throwing_view(tag_name, spec, throwing)
     }
 
@@ -166,7 +150,7 @@ impl FyreElementRegistry {
     ) -> Result<(), FyreDiagnostic> {
         if self.is_frozen() {
             return Err(FyreDiagnostic::warning(
-                diag_codes::TAG_SLOT_OR_RESERVED,
+                diag_codes::TAG_RESERVED,
                 "Cannot register custom view after FyreEngine::start() has frozen the boot-time DialectManifest.",
             ));
         }
@@ -184,7 +168,7 @@ impl FyreElementRegistry {
     ) -> Result<(), FyreDiagnostic> {
         if self.is_frozen() {
             return Err(FyreDiagnostic::warning(
-                diag_codes::TAG_SLOT_OR_RESERVED,
+                diag_codes::TAG_RESERVED,
                 "Cannot register element descriptor after FyreEngine::start().",
             ));
         }
@@ -200,7 +184,13 @@ impl FyreElementRegistry {
         let tag = spec.tag_name.clone();
         let lower = tag.to_ascii_lowercase();
         if let Ok(mut views) = self.views.write() {
-            views.insert(tag.clone(), RegisteredView { spec, custom_builder });
+            views.insert(
+                tag.clone(),
+                RegisteredView {
+                    spec,
+                    custom_builder,
+                },
+            );
         }
         // First canonical casing wins in O(1) typo suggestion index (`SPEC.md` §3.4).
         if let Ok(mut idx) = self.lower_index.write() {
@@ -231,7 +221,8 @@ impl FyreElementRegistry {
                 "Cannot register custom modifier after FyreEngine::start().",
             ));
         }
-        self.modifier_engine.register_modifier(name, allowed_tags, handler);
+        self.modifier_engine
+            .register_modifier(name, allowed_tags, handler);
         Ok(())
     }
 
@@ -271,7 +262,10 @@ impl FyreElementRegistry {
     }
 
     /// Registers a capability provider (`fyre.clipboard`, `fyre.geolocation`, etc.) before boot.
-    pub fn register_capability(&self, cap: Arc<dyn FyreCapability>) -> Result<String, FyreDiagnostic> {
+    pub fn register_capability(
+        &self,
+        cap: Arc<dyn FyreCapabilityProvider>,
+    ) -> Result<String, FyreDiagnostic> {
         if self.is_frozen() {
             return Err(FyreDiagnostic::warning(
                 diag_codes::BRIDGE_PROTOCOL,
@@ -293,7 +287,9 @@ impl FyreElementRegistry {
         if let Ok(idx) = self.lower_index.read()
             && let Some(canonical) = idx.get(&lower)
         {
-            return TagLookupResult::CasingMismatch { suggestion: canonical.clone() };
+            return TagLookupResult::CasingMismatch {
+                suggestion: canonical.clone(),
+            };
         }
         TagLookupResult::Unknown
     }
@@ -302,7 +298,10 @@ impl FyreElementRegistry {
     #[must_use]
     pub fn suggest(&self, tag_name: &str) -> Option<String> {
         let lower = tag_name.to_ascii_lowercase();
-        self.lower_index.read().ok().and_then(|idx| idx.get(&lower).cloned())
+        self.lower_index
+            .read()
+            .ok()
+            .and_then(|idx| idx.get(&lower).cloned())
     }
 
     /// Returns whether a custom builder is registered for `tag_name`.
@@ -332,10 +331,12 @@ impl FyreElementRegistry {
             Ok(Ok(widget)) => Some(Ok(widget)),
             Ok(Err(err)) => Some(Err(FyreDiagnostic::error(
                 diag_codes::VIEW_FAULT,
-                format!("Custom view <{}> returned error: {err}", node.tag),
+                format!(
+                    "Custom view {} returned error: {err}",
+                    node.node_summary()
+                ),
             )
-            .with_node(node.id)
-            .with_node_summary(node.node_summary()))),
+            .with_node(node.id))),
             Err(panic_payload) => {
                 let reason = panic_payload
                     .downcast_ref::<&str>()
@@ -344,10 +345,12 @@ impl FyreElementRegistry {
                     .unwrap_or("unknown panic");
                 Some(Err(FyreDiagnostic::error(
                     diag_codes::VIEW_FAULT,
-                    format!("Custom view <{}> panicked (isolated): {reason}", node.tag),
+                    format!(
+                        "Custom view {} panicked (isolated): {reason}",
+                        node.node_summary()
+                    ),
                 )
-                .with_node(node.id)
-                .with_node_summary(node.node_summary())))
+                .with_node(node.id)))
             }
         }
     }
@@ -359,19 +362,20 @@ impl FyreElementRegistry {
             TagLookupResult::CasingMismatch { suggestion } => FyreDiagnostic::warning(
                 diag_codes::TAG_CASING,
                 format!(
-                    "Unregistered tag <{}> matches registered element <{suggestion}> with different casing.",
-                    node.tag
+                    "Unregistered tag {} matches registered element <{suggestion}> with different casing.",
+                    node.node_summary()
                 ),
             )
             .with_hint(format!("Did you mean <{suggestion}>?"))
-            .with_node(node.id)
-            .with_node_summary(node.node_summary()),
+            .with_node(node.id),
             _ => FyreDiagnostic::warning(
                 diag_codes::TAG_UNKNOWN,
-                format!("Unregistered VML element <{}>; rendering children transparently.", node.tag),
+                format!(
+                    "Unregistered VML element {}; rendering children transparently.",
+                    node.node_summary()
+                ),
             )
-            .with_node(node.id)
-            .with_node_summary(node.node_summary()),
+            .with_node(node.id),
         }
     }
 
@@ -409,7 +413,7 @@ impl FyreElementRegistry {
     /// Builds `FyreDialectCapabilities` with a lock-free signature `@supports` probe (`SPEC.md` §6.4).
     #[must_use]
     pub fn build_dialect_capabilities(&self) -> FyreDialectCapabilities {
-        let mut caps = FyreDialectCapabilities::gtk_default();
+        let mut caps = gtk_default_dialect_capabilities();
         if let Ok(views) = self.views.read() {
             for tag in views.keys() {
                 caps = caps.with_element(tag.clone());
@@ -428,7 +432,10 @@ impl FyreElementRegistry {
         if let Ok(mut guard) = self.frozen.write() {
             *guard = true;
         }
-        (self.build_dialect_manifest(), self.build_dialect_capabilities())
+        (
+            self.build_dialect_manifest(),
+            self.build_dialect_capabilities(),
+        )
     }
 }
 
@@ -457,7 +464,7 @@ fn spec(
     }
 }
 
-/// Complete built-in GTK 4 + Libadwaita element catalog (60+ exact PascalCase tags).
+/// Complete built-in GTK 4 + Libadwaita element catalog (every tag genuinely rendered by `reconciler.rs`).
 #[must_use]
 pub fn builtin_gtk_element_specs() -> Vec<FyreElementDefinitionSpec> {
     use FyreControlStateSchema as S;
@@ -492,8 +499,9 @@ pub fn builtin_gtk_element_specs() -> Vec<FyreElementDefinitionSpec> {
         spec("NavigationLink", &["destination", "href", "title", "presentation"], false, S::None, "link", &[], false, &["activate"]),
         spec("TabView", &["selection", "selected"], true, S::Selection, "tablist", &[], false, &["change"]),
         spec("Tab", &["id", "title", "icon", "badge"], false, S::None, "tab", &[], false, &["select"]),
-        // Collections & Tables
+        // Virtualized Collections & Tables (`gtk4::ListView` backed by `gio::ListStore` + `SignalListItemFactory`)
         spec("List", &["selection", "selectionMode"], true, S::Selection, "list", &[], false, &["select"]),
+        spec("LazyVStack", &["spacing", "selection", "selectionMode"], true, S::Selection, "list", &[], false, &["select"]),
         spec("Table", &["selection", "striped"], true, S::Selection, "table", &[], false, &["select"]),
         spec("TableColumn", &["title", "width"], false, S::None, "columnheader", &[], false, &[]),
         spec("TableRow", &["id", "selected"], false, S::None, "row", &[], false, &["activate"]),
@@ -501,10 +509,10 @@ pub fn builtin_gtk_element_specs() -> Vec<FyreElementDefinitionSpec> {
         // Disclosure, Modals, Dialogs, Popovers & Menus
         spec("DisclosureGroup", &["label", "isExpanded", "expanded"], true, S::Checked, "group", &["label"], false, &["toggle"]),
         spec("Dialog", &["title", "body", "heading", "open"], false, S::None, "dialog", &["actions"], false, &["response"]),
-        spec("Modal", &["title", "open", "presentation"], false, S::None, "dialog", &["content"], false, &["dismiss"]),
+        spec("Modal", &["title", "open", "is-presented", "presentation"], false, S::None, "dialog", &["content"], false, &["dismiss"]),
         spec("Popover", &["open", "position"], false, S::None, "dialog", &["content"], false, &["closed"]),
         spec("Menu", &["label", "icon"], false, S::None, "menu", &["items"], false, &["select"]),
-        // Typography (Notice: PascalCase <Title> and <Link> are explicitly accepted per SPEC.md §3.2!)
+        // Typography (PascalCase <Title> and <Link> are explicitly accepted per SPEC.md §3.2!)
         spec("Label", &["text", "wrap", "ellipsize", "selectable"], false, S::None, "none", &[], true, &[]),
         spec("Text", &["text", "context", "wrap", "selectable"], false, S::None, "none", &[], true, &[]),
         spec("Heading", &["level", "text"], false, S::None, "heading", &[], true, &[]),

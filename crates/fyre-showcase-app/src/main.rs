@@ -14,12 +14,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fyre_bridge::{
-    FYRE_DIALECT, FyreClientProfile, FyreColorScheme, FyreDialogResponse, FyreHost,
-    crane_mock_version,
-};
+use fyre_bridge::{FyreColorScheme, FyreDialogResponse, FyreHost, crane_mock_version};
 use fyre_gtk::{
-    ActiveModalPresentation, FyreGtkReconciler, FyreLifecycleOverlayHost, build_gtk_alert_dialog,
+    ActiveModalPresentation, FYRE_DIALECT, FyreGtkReconciler, FyreLifecycleOverlayHost,
+    build_gtk_alert_dialog, gtk_profile_detect_from_env, gtk_profile_gnome_wayland_dark,
 };
 use fyre_showcase_kit::{
     InspectorTab, SHOWCASE_ROUTES, ShowcaseController, find_route, highlight_vml_pango_themed,
@@ -82,7 +80,7 @@ fn parse_cli_args() -> Result<CliConfig, String> {
 }
 
 fn run_headless_check() -> ExitCode {
-    let mut ctrl = ShowcaseController::new(FyreClientProfile::gnome_wayland_dark());
+    let mut ctrl = ShowcaseController::new(gtk_profile_gnome_wayland_dark());
     let results = ctrl.run_16_route_check();
     let mut failures = 0usize;
     println!(
@@ -202,7 +200,7 @@ fn build_ui(app: &adw::Application, cfg: &CliConfig) {
     install_menubar_and_accels(app);
 
     let style_mgr = adw::StyleManager::default();
-    let mut profile = FyreClientProfile::detect_from_env(1280, 800);
+    let mut profile = gtk_profile_detect_from_env(1280, 800);
     if std::env::var_os("FYRE_COLOR_SCHEME").is_none() {
         let os_dark = style_mgr.is_dark();
         profile.color_scheme = if os_dark {
@@ -210,16 +208,15 @@ fn build_ui(app: &adw::Application, cfg: &CliConfig) {
         } else {
             FyreColorScheme::Light
         };
-        profile.theme = if os_dark {
+        profile.theme = Some(if os_dark {
             "adwaita-dark".to_owned()
         } else {
-            "adwaita".to_owned()
-        };
+            "adwaita-light".to_owned()
+        });
     } else {
         match profile.color_scheme {
             FyreColorScheme::Light => style_mgr.set_color_scheme(adw::ColorScheme::ForceLight),
             FyreColorScheme::Dark => style_mgr.set_color_scheme(adw::ColorScheme::ForceDark),
-            FyreColorScheme::System => style_mgr.set_color_scheme(adw::ColorScheme::Default),
         }
     }
 
@@ -474,7 +471,6 @@ fn build_ui(app: &adw::Application, cfg: &CliConfig) {
             let desired_scheme = match prof.color_scheme {
                 FyreColorScheme::Light => adw::ColorScheme::ForceLight,
                 FyreColorScheme::Dark => adw::ColorScheme::ForceDark,
-                FyreColorScheme::System => adw::ColorScheme::Default,
             };
             if style_mgr.color_scheme() != desired_scheme {
                 suppress_style_notify.set(true);

@@ -1,10 +1,10 @@
 //! Centralized `SafeAttributes` sanitization (`SPEC.md` §5.3) emitting `FYRE-ATTR-001`
 //! whenever attributes carry `NaN`, `±Infinity`, negative extents, inverted ranges,
-//! or disallowed URL schemes.
+//! or disallowed URL schemes (delegating URL checks strictly to `fyre_bridge::sanitize_url`).
 
 use std::collections::BTreeMap;
 
-use fyre_bridge::{FyreDiagnostic, FyreNodeId, diag_codes};
+use fyre_bridge::{FyreDiagnostic, FyreNodeId, UrlContext, diag_codes};
 
 /// Safe attribute parser & sanitizer bound to an optional [`FyreNodeId`].
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +65,12 @@ impl<'a> SafeAttributes<'a> {
         };
         let val = self.finite_f64(name, default, diags);
         if val < 0.0 {
-            self.push_diag(diags, name, raw, "negative extent rejected; clamped to default");
+            self.push_diag(
+                diags,
+                name,
+                raw,
+                "negative extent rejected; clamped to default",
+            );
             default.max(0.0)
         } else {
             val
@@ -140,26 +145,41 @@ impl<'a> SafeAttributes<'a> {
         }
     }
 
-    /// Validates a URL attribute against safe schemes (`http`, `https`, relative `/...`,
-    /// and `data:` ONLY when `allow_data` is `true`). Rejects `javascript:`, `vbscript:`,
-    /// `file:`, control chars, backslashes, and `..` path traversal (`FYRE-ATTR-001`).
+    /// Validates a URL attribute under an explicit [`UrlContext`] via `fyre_bridge::sanitize_url`,
+    /// emitting `FYRE-ATTR-001` on rejection.
+    pub fn safe_url_for_context(
+        &self,
+        name: &str,
+        context: UrlContext,
+        diags: &mut Vec<FyreDiagnostic>,
+    ) -> Option<String> {
+        let raw = self.raw(name)?;
+        match fyre_bridge::sanitize_url(raw, context) {
+            Ok(clean) => Some(clean),
+            Err(err) => {
+                self.push_diag(diags, name, raw, &err.to_string());
+                None
+            }
+        }
+    }
+
+    /// Validates a URL attribute using [`UrlContext::Image`] when `allow_data == true` or
+    /// [`UrlContext::Link`] when `allow_data == false`, emitting `FYRE-ATTR-001` on rejection.
     pub fn safe_url(
         &self,
         name: &str,
         allow_data: bool,
         diags: &mut Vec<FyreDiagnostic>,
     ) -> Option<String> {
-        let raw = self.raw(name)?;
-        match sanitize_url(raw, allow_data) {
-            Ok(clean) => Some(clean),
-            Err(reason) => {
-                self.push_diag(diags, name, raw, &reason);
-                None
-            }
-        }
+        let ctx = if allow_data {
+            UrlContext::Image
+        } else {
+            UrlContext::Link
+        };
+        self.safe_url_for_context(name, ctx, diags)
     }
 
-    /// Presence boolean semantics (`VML 2.0 §3.4`):
+    /// Presence boolean semantics (`VML 2.1 §3.4`):
     /// absent / `"false"` / `"0"` -> `false`; `""` / attr name / `"true"` / `"1"` -> `true`.
     #[must_use]
     pub fn presence_bool(&self, name: &str) -> bool {
@@ -176,7 +196,7 @@ impl<'a> SafeAttributes<'a> {
         true
     }
 
-    /// Explicit-value boolean semantics (`VML 2.0 §3.4`):
+    /// Explicit-value boolean semantics (`VML 2.1 §3.4`):
     /// requires explicit `"true"` or `"false"` to override `default`.
     #[must_use]
     pub fn explicit_bool(&self, name: &str, default: bool) -> bool {
@@ -202,38 +222,13 @@ impl<'a> SafeAttributes<'a> {
     }
 }
 
-/// Standalone URL sanitizer enforcing `SPEC.md` §5.3 URL scheme & traversal rules.
+/// Standalone URL sanitizer delegating directly to hardened `fyre_bridge::sanitize_url`
+/// (`SPEC.md` §5.3 & `fyre-tck/fixtures/security/url_and_injection.json`).
 pub fn sanitize_url(raw: &str, allow_data: bool) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("empty URL".to_owned());
-    }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        return Err("URL contains ASCII control characters".to_owned());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("%00") || lower.contains('\\') || lower.contains("%5c") {
-        return Err("URL contains disallowed null byte or backslash".to_owned());
-    }
-    for seg in trimmed.split(['/', '?', '#']) {
-        if seg == ".." || seg.eq_ignore_ascii_case("%2e%2e") {
-            return Err("URL contains path traversal segment '..'".to_owned());
-        }
-    }
-    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
-        return Ok(trimmed.to_owned());
-    }
-    if let Some((scheme, _rest)) = trimmed.split_once(':') {
-        let scheme_l = scheme.trim().to_ascii_lowercase();
-        match scheme_l.as_str() {
-            "http" | "https" => Ok(trimmed.to_owned()),
-            "data" if allow_data => Ok(trimmed.to_owned()),
-            "javascript" | "vbscript" | "file" | "data" => {
-                Err(format!("disallowed URL scheme '{scheme_l}:'"))
-            }
-            other => Err(format!("unsupported URL scheme '{other}:'")),
-        }
+    let ctx = if allow_data {
+        UrlContext::Image
     } else {
-        Ok(trimmed.to_owned())
-    }
+        UrlContext::Link
+    };
+    fyre_bridge::sanitize_url(raw, ctx).map_err(|e| e.to_string())
 }

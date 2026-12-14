@@ -127,7 +127,8 @@ dependencies = [
 
 [[package]]
 name = "fyre-bridge"
-version = "0.1.0"
+version = "0.3.0"
+source = "git+https://github.com/fyre-project/fyre-bridge-rs.git?tag=v0.3.0#0c678fa98930b8a9dfe33dd254bd30a03f7bf466"
 
 [[package]]
 name = "fyre-gtk"

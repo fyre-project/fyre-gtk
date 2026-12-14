@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/fyre-bridge",
     "crates/fyre-gtk",
     "crates/fyre-location",
     "crates/fyre-motion",
@@ -20,6 +19,6 @@ rust-version = "1.85"
 [workspace.dependencies]
 gtk4 = { version = "0.10.3", features = ["v4_14"] }
 libadwaita = { version = "0.8.1", features = ["v1_6"] }
-fyre-bridge = { path = "crates/fyre-bridge" }
+fyre-bridge = { version = "0.3.0", git = "https://github.com/fyre-project/fyre-bridge-rs.git", tag = "v0.3.0" }
 fyre-gtk = { path = "crates/fyre-gtk" }
 fyre-showcase-kit = { path = "crates/fyre-showcase-kit" }

@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use fyre_bridge::{
-    FyreDiagnostic, FyreDialogRequest, FyreNavigationEvent, FyreNavigationFailure,
-    FyreNavigationKind, FyrePresentationHint, JsonValue, MAX_HISTORY_DELTA, diag_codes,
+    FyreDiagnostic, FyreDialogRequest, FyreNavigationEvent, FyreNavigationKind,
+    FyrePresentationHint, JsonValue, MAX_HISTORY_DELTA, UrlContext, diag_codes,
 };
 
 use crate::store::FyreNodeSnapshot;
@@ -14,9 +14,9 @@ use crate::store::FyreNodeSnapshot;
 /// Maximum frozen back-stack snapshots kept in LRU memory (`SPEC.md` §9.1).
 pub const MAX_FROZEN_SNAPSHOTS: usize = 16;
 /// Hard byte cap for serialized [`FyreRestorableSessionState`] (`SPEC.md` §4.4 — 64 KiB).
-pub const MAX_RESTORABLE_SESSION_BYTES: usize = 65_536;
+pub const MAX_RESTORABLE_SESSION_BYTES: usize = fyre_bridge::MAX_RESTORABLE_SESSION_BYTES;
 /// Schema version for [`FyreRestorableSessionState`].
-pub const RESTORABLE_SESSION_SCHEMA_VERSION: u32 = 1;
+pub const RESTORABLE_SESSION_SCHEMA_VERSION: u32 = fyre_bridge::RESTORABLE_SESSION_SCHEMA_VERSION;
 
 /// Single navigation entry on the session stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +31,16 @@ pub struct NavigationEntry {
 /// Active modal presentation kind (strictly distinguishing `Sheet` vs `FullScreenCover`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModalPresentation {
-    Sheet { url: String, title: Option<String>, entry_key: String },
-    FullScreenCover { url: String, title: Option<String>, entry_key: String },
+    Sheet {
+        url: String,
+        title: Option<String>,
+        entry_key: String,
+    },
+    FullScreenCover {
+        url: String,
+        title: Option<String>,
+        entry_key: String,
+    },
 }
 
 /// Non-blocking navigation error banner surfaced when navigation fails over an existing live `<body>`.
@@ -40,7 +48,7 @@ pub enum ActiveModalPresentation {
 pub struct NavigationErrorBanner {
     pub url: String,
     pub message: String,
-    pub status_code: Option<i32>,
+    pub status_code: Option<u16>,
     pub is_offline: bool,
 }
 
@@ -86,7 +94,8 @@ impl NavigationCoordinator {
 
     #[must_use]
     pub fn can_go_forward(&self) -> bool {
-        self.current_index.is_some_and(|i| i + 1 < self.stack.len())
+        self.current_index
+            .is_some_and(|i| i + 1 < self.stack.len())
     }
 
     #[must_use]
@@ -131,7 +140,11 @@ impl NavigationCoordinator {
     }
 
     /// Stores a frozen back-stack snapshot in the bounded 16-entry LRU cache (`SPEC.md` §9.1).
-    pub fn cache_frozen_snapshot(&mut self, entry_key: impl Into<String>, snapshot: FyreNodeSnapshot) {
+    pub fn cache_frozen_snapshot(
+        &mut self,
+        entry_key: impl Into<String>,
+        snapshot: FyreNodeSnapshot,
+    ) {
         let key = entry_key.into();
         self.frozen_order.retain(|k| k != &key);
         while self.frozen_order.len() >= MAX_FROZEN_SNAPSHOTS {
@@ -180,7 +193,10 @@ impl NavigationCoordinator {
         if idx == 0 {
             None
         } else {
-            Some(-(isize::try_from(idx).unwrap_or(MAX_HISTORY_DELTA)).clamp(-MAX_HISTORY_DELTA, MAX_HISTORY_DELTA))
+            Some(
+                -(isize::try_from(idx).unwrap_or(MAX_HISTORY_DELTA))
+                    .clamp(-MAX_HISTORY_DELTA, MAX_HISTORY_DELTA),
+            )
         }
     }
 
@@ -285,8 +301,10 @@ impl NavigationCoordinator {
                         }
                     }
                     FyreNavigationKind::SameDocumentTraverse => {
-                        if let Some(pos) =
-                            self.stack.iter().position(|e| e.entry_key == new_entry.entry_key)
+                        if let Some(pos) = self
+                            .stack
+                            .iter()
+                            .position(|e| e.entry_key == new_entry.entry_key)
                         {
                             self.current_index = Some(pos);
                         } else if *entry_index < self.stack.len() {
@@ -309,23 +327,42 @@ impl NavigationCoordinator {
                     }
                 }
             }
-            FyreNavigationEvent::Failed(fail) => {
-                self.record_navigation_failure(fail, has_rendered_body);
+            FyreNavigationEvent::Failed {
+                url,
+                status_code,
+                message,
+                is_offline,
+                ..
+            } => {
+                self.record_navigation_failure(
+                    url,
+                    message,
+                    *status_code,
+                    *is_offline,
+                    has_rendered_body,
+                );
             }
         }
     }
 
-    pub fn record_navigation_failure(&mut self, fail: &FyreNavigationFailure, has_rendered_body: bool) {
+    pub fn record_navigation_failure(
+        &mut self,
+        url: &str,
+        message: &str,
+        status_code: Option<u16>,
+        is_offline: bool,
+        has_rendered_body: bool,
+    ) {
         self.diagnostics.push(FyreDiagnostic::warning(
             diag_codes::NAV_ERROR,
-            format!("Navigation failed for '{}': {}", fail.url, fail.message),
+            format!("Navigation failed for '{url}': {message}"),
         ));
         if has_rendered_body {
             self.error_banner = Some(NavigationErrorBanner {
-                url: fail.url.clone(),
-                message: fail.message.clone(),
-                status_code: fail.status_code,
-                is_offline: fail.is_offline,
+                url: url.to_owned(),
+                message: message.to_owned(),
+                status_code,
+                is_offline,
             });
         }
     }
@@ -335,9 +372,13 @@ impl NavigationCoordinator {
         self.diagnostics.push(
             FyreDiagnostic::warning(
                 diag_codes::NAV_MOUNT_TIMEOUT,
-                format!("Navigation destination '{destination}' failed to mount within watchdog timeout."),
+                format!(
+                    "Navigation destination '{destination}' failed to mount within watchdog timeout."
+                ),
             )
-            .with_hint("Check for colliding modal presenters or unmounted NavigationStack container."),
+            .with_hint(
+                "Check for colliding modal presenters or unmounted NavigationStack container.",
+            ),
         );
     }
 
@@ -346,7 +387,9 @@ impl NavigationCoordinator {
         self.diagnostics.push(
             FyreDiagnostic::warning(
                 diag_codes::NAV_POP_STALE,
-                format!("Popped navigation destination '{destination}' remained mounted; reconciling path."),
+                format!(
+                    "Popped navigation destination '{destination}' remained mounted; reconciling path."
+                ),
             )
             .with_hint("Ensure NavigationStack path matches NavigationCoordinator stack."),
         );
@@ -381,7 +424,7 @@ impl NavigationCoordinator {
 }
 
 // ============================================================================
-// Deep-Link Sanitization (`SPEC.md` §4.4)
+// Deep-Link Sanitization (`SPEC.md` §4.4) — Backed by `fyre_bridge::security`
 // ============================================================================
 
 /// Configuration controlling allowed schemes, hosts, and custom scheme origin rewriting.
@@ -403,6 +446,20 @@ impl Default for FyreDeepLinkConfiguration {
     }
 }
 
+impl FyreDeepLinkConfiguration {
+    fn to_bridge_config(&self) -> fyre_bridge::FyreDeepLinkConfiguration {
+        fyre_bridge::FyreDeepLinkConfiguration {
+            allowed_schemes: self.allowed_schemes.clone(),
+            allowed_hosts: self.allowed_hosts.clone().unwrap_or_default(),
+            custom_scheme_to_origin: self
+                .custom_scheme_to_origin
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+}
+
 /// Validates and rewrites incoming deep links, emitting `FYRE-NAV-003` on rejection.
 #[derive(Debug, Clone, Default)]
 pub struct FyreDeepLinkRouter {
@@ -417,88 +474,19 @@ impl FyreDeepLinkRouter {
 
     /// Resolves `raw_url` to a safe navigable URL or returns a `FYRE-NAV-003` diagnostic.
     pub fn resolve(&self, raw_url: &str) -> Result<String, FyreDiagnostic> {
-        let trimmed = raw_url.trim();
-        if trimmed.is_empty() {
-            return Err(nav_reject("Empty deep link URL."));
-        }
-        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(nav_reject("Deep link contains ASCII control characters."));
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("%00") || lower.contains('\\') || lower.contains("%5c") {
-            return Err(nav_reject("Deep link contains null byte or backslash."));
-        }
-        let Some((raw_scheme, after_colon)) = trimmed.split_once(':') else {
-            return Err(nav_reject("Deep link missing URL scheme."));
-        };
-        let scheme = raw_scheme.trim().to_ascii_lowercase();
-        if matches!(scheme.as_str(), "javascript" | "vbscript" | "data" | "file") {
-            return Err(nav_reject(&format!("Forbidden deep link scheme '{scheme}:'.")));
-        }
-
-        // Check custom scheme rewrite
-        if let Some(target_origin) = self.config.custom_scheme_to_origin.get(&scheme) {
-            let rest = after_colon.strip_prefix("//").unwrap_or(after_colon);
-            let authority = rest.split('/').next().unwrap_or("");
-            if authority.contains('@') {
-                return Err(nav_reject("Userinfo ('user:pass@') forbidden on custom-scheme deep link."));
-            }
-            if authority.contains(':') {
-                return Err(nav_reject("Port override forbidden on custom-scheme deep link."));
-            }
-            validate_path_segments(rest)?;
-            let path = if rest.starts_with('/') {
-                rest.to_owned()
-            } else if rest.is_empty() {
-                "/".to_owned()
-            } else {
-                format!("/{rest}")
-            };
-            let origin_clean = target_origin.trim_end_matches('/');
-            return Ok(format!("{origin_clean}{path}"));
-        }
-
-        if !self.config.allowed_schemes.iter().any(|s| s.eq_ignore_ascii_case(&scheme)) {
-            return Err(nav_reject(&format!("Disallowed deep link scheme '{scheme}:'.")));
-        }
-
-        let Some(after_slashes) = after_colon.strip_prefix("//") else {
-            return Err(nav_reject("Deep link missing authority '//'."));
-        };
-        let (authority, path_and_query) = match after_slashes.find('/') {
-            Some(idx) => (&after_slashes[..idx], &after_slashes[idx..]),
-            None => (after_slashes, "/"),
-        };
-        if authority.is_empty() {
-            return Err(nav_reject("Deep link missing host."));
-        }
-        if authority.contains('@') {
-            return Err(nav_reject("Deep link userinfo ('user:pass@') rejected."));
-        }
-        let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
-        if let Some(ref allowed_hosts) = self.config.allowed_hosts
-            && !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
-        {
-            return Err(nav_reject(&format!("Host '{host}' is not in deep-link allowlist.")));
-        }
-        validate_path_segments(path_and_query)?;
-        Ok(trimmed.to_owned())
+        let resolved = self
+            .config
+            .to_bridge_config()
+            .resolve(raw_url)
+            .map_err(|b| *b)?;
+        // Belt-and-suspenders parity check with shared TCK `UrlContext::DeepLink`.
+        fyre_bridge::sanitize_url(&resolved, UrlContext::DeepLink).map_err(|e| {
+            FyreDiagnostic::warning(
+                diag_codes::NAV_ERROR,
+                format!("Rejected deep link '{raw_url}': {e}"),
+            )
+        })
     }
-}
-
-fn validate_path_segments(path_and_query: &str) -> Result<(), FyreDiagnostic> {
-    let path_only = path_and_query.split(['?', '#']).next().unwrap_or(path_and_query);
-    for seg in path_only.split('/') {
-        let lower = seg.to_ascii_lowercase();
-        if seg == "." || seg == ".." || lower == "%2e" || lower == "%2e%2e" {
-            return Err(nav_reject(&format!("Dot-segment path traversal ('{seg}') rejected in deep link.")));
-        }
-    }
-    Ok(())
-}
-
-fn nav_reject(reason: &str) -> FyreDiagnostic {
-    FyreDiagnostic::warning(diag_codes::NAV_ERROR, format!("Rejected deep link: {reason}"))
 }
 
 // ============================================================================
@@ -531,7 +519,10 @@ impl FyreRestorableSessionState {
         router.resolve(&self.url)?;
 
         let mut obj = BTreeMap::new();
-        obj.insert("schemaVersion".to_owned(), JsonValue::Number(f64::from(self.schema_version)));
+        obj.insert(
+            "schemaVersion".to_owned(),
+            JsonValue::Number(f64::from(self.schema_version)),
+        );
         obj.insert("url".to_owned(), JsonValue::String(self.url.clone()));
         if let Some(ref t) = self.title {
             obj.insert("title".to_owned(), JsonValue::String(t.clone()));
@@ -561,53 +552,12 @@ impl FyreRestorableSessionState {
 
     /// Decodes UTF-8 JSON enforcing the 64 KiB cap, `schemaVersion == 1`, and `http`/`https` URL allowlist.
     pub fn decode_json(raw: &str) -> Result<Self, FyreDiagnostic> {
-        if raw.len() > MAX_RESTORABLE_SESSION_BYTES {
-            return Err(FyreDiagnostic::warning(
-                diag_codes::NAV_ERROR,
-                format!(
-                    "Oversized restorable session state dropped ({} > {MAX_RESTORABLE_SESSION_BYTES} bytes).",
-                    raw.len()
-                ),
-            ));
-        }
-        let parsed = JsonValue::parse(raw).map_err(|e| {
-            FyreDiagnostic::warning(
-                diag_codes::NAV_ERROR,
-                format!("Corrupt restorable session state JSON dropped: {e}"),
-            )
-        })?;
-        let ver = parsed.get("schemaVersion").and_then(JsonValue::as_u64);
-        if ver != Some(u64::from(RESTORABLE_SESSION_SCHEMA_VERSION)) {
-            return Err(FyreDiagnostic::warning(
-                diag_codes::NAV_ERROR,
-                format!("Unsupported restorable session schemaVersion ({ver:?}); dropped."),
-            ));
-        }
-        let Some(url) = parsed.get("url").and_then(JsonValue::as_str) else {
-            return Err(FyreDiagnostic::warning(
-                diag_codes::NAV_ERROR,
-                "Restorable session state missing 'url' field.",
-            ));
-        };
-        let router = FyreDeepLinkRouter::default();
-        let safe_url = router.resolve(url)?;
-        let title = parsed.get("title").and_then(JsonValue::as_str).map(str::to_owned);
-        let mut scroll_offsets = BTreeMap::new();
-        if let Some(map) = parsed.get("scrollOffsets").and_then(JsonValue::as_object) {
-            for (k, v) in map {
-                if let Some(arr) = v.as_array()
-                    && arr.len() == 2
-                    && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
-                {
-                    scroll_offsets.insert(k.clone(), (x, y));
-                }
-            }
-        }
+        let bridge = fyre_bridge::FyreRestorableSessionState::from_json(raw).map_err(|b| *b)?;
         Ok(Self {
-            schema_version: RESTORABLE_SESSION_SCHEMA_VERSION,
-            url: safe_url,
-            title,
-            scroll_offsets,
+            schema_version: bridge.schema_version,
+            url: bridge.url,
+            title: bridge.title,
+            scroll_offsets: bridge.scroll_offsets,
         })
     }
 }

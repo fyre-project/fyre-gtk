@@ -4,14 +4,18 @@
 //! - 3-tab syntax-highlighted Source Inspector (`VML`, `gtk.vss`, `tokens.vss`) + Copy (`fyre.clipboard`)
 //! - Interactive counter atomic diff & 200-op `/benchmark` burst
 
-use fyre_bridge::{FyreClientProfile, FyreHost};
+use fyre_bridge::FyreHost;
+use fyre_gtk::{
+    gtk_profile_gnome_wayland_dark, gtk_profile_gnome_wayland_light, gtk_profile_macos_quartz,
+    gtk_profile_mobile_linux_phosh,
+};
 use fyre_showcase_kit::{
     InspectorTab, SHOWCASE_ROUTES, ShowcaseController, highlight_vml_pango, highlight_vss_pango,
 };
 
 #[test]
 fn sixteen_route_zero_diagnostic_sweep() {
-    let mut ctrl = ShowcaseController::new(FyreClientProfile::gnome_wayland_dark());
+    let mut ctrl = ShowcaseController::new(gtk_profile_gnome_wayland_dark());
     let results = ctrl.run_16_route_check();
     assert_eq!(results.len(), 16);
     assert_eq!(SHOWCASE_ROUTES.len(), 16);
@@ -37,12 +41,12 @@ fn sixteen_route_zero_diagnostic_sweep() {
 
 #[test]
 fn desktop_native_live_rfc9110_accept_negotiation_all_4_presets() {
-    let mut ctrl = ShowcaseController::new(FyreClientProfile::gnome_wayland_dark());
+    let mut ctrl = ShowcaseController::new(gtk_profile_gnome_wayland_dark());
     for (preset, expected_text) in [
-        (FyreClientProfile::gnome_wayland_dark(), "GNOME Adaptive Split-View"),
-        (FyreClientProfile::gnome_wayland_light(), "theme=adwaita"),
-        (FyreClientProfile::mobile_linux_phosh(), "Compact Single-Column Touch Layout (Phosh)"),
-        (FyreClientProfile::macos_quartz(), "Retina Quartz Desktop Shell (macOS GTK 4)"),
+        (gtk_profile_gnome_wayland_dark(), "GNOME Adaptive Split-View"),
+        (gtk_profile_gnome_wayland_light(), "theme=adwaita-light"),
+        (gtk_profile_mobile_linux_phosh(), "Compact Single-Column Touch Layout (Phosh)"),
+        (gtk_profile_macos_quartz(), "Retina Quartz Desktop Shell (macOS GTK 4)"),
     ] {
         ctrl.engine_mut().set_client_profile(preset);
         ctrl.navigate_to_route("/desktop-native");
@@ -56,7 +60,7 @@ fn desktop_native_live_rfc9110_accept_negotiation_all_4_presets() {
 
 #[test]
 fn three_tab_source_inspector_and_clipboard_copy() {
-    let mut ctrl = ShowcaseController::new(FyreClientProfile::gnome_wayland_dark());
+    let mut ctrl = ShowcaseController::new(gtk_profile_gnome_wayland_dark());
     ctrl.navigate_to_route("/vss");
 
     // VML tab
@@ -81,14 +85,14 @@ fn three_tab_source_inspector_and_clipboard_copy() {
     let clip_read = ctrl
         .engine()
         .host()
-        .invoke_capability("fyre.clipboard", "readString", "{}")
+        .invoke_capability("fyre.clipboard", "read", "{}")
         .expect("read clipboard");
     assert!(clip_read.contains("--fyre-accent"));
 }
 
 #[test]
 fn benchmark_200_op_burst_succeeds() {
-    let mut ctrl = ShowcaseController::new(FyreClientProfile::gnome_wayland_dark());
+    let mut ctrl = ShowcaseController::new(gtk_profile_gnome_wayland_dark());
     ctrl.navigate_to_route("/benchmark");
     let us = ctrl.run_benchmark_burst();
     assert!(us < 5_000_000, "200-op burst took unusually long: {us} µs");
@@ -121,7 +125,7 @@ fn showcase_honesty_media_png_typography_sfnt_buttons_lifecycle_and_light_inspec
     assert!(fyre_gtk::is_valid_sfnt(&sfnt));
     assert!(sfnt.len() > 256, "expected real multi-table SFNT, got {} bytes", sfnt.len());
 
-    let mut ctrl = ShowcaseController::new(FyreClientProfile::gnome_wayland_dark());
+    let mut ctrl = ShowcaseController::new(gtk_profile_gnome_wayland_dark());
     ctrl.navigate_to_route("/typography");
     assert!(
         ctrl.engine().font_registry().match_face("FyreDisplay", 700, fyre_bridge::FyreFontStyle::Normal).is_some(),
@@ -157,7 +161,7 @@ fn showcase_honesty_media_png_typography_sfnt_buttons_lifecycle_and_light_inspec
     let clip = ctrl
         .engine()
         .host()
-        .invoke_capability("fyre.clipboard", "readString", "{}")
+        .invoke_capability("fyre.clipboard", "read", "{}")
         .expect("read clipboard");
     assert!(clip.contains("https://fyre.dev/spec"), "clipboard was: {clip}");
 

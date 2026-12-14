@@ -60,7 +60,7 @@ typedef struct {
 /* Free any owned byte buffer returned by crane_mock_* functions. Safe on {NULL, 0}. */
 void crane_bytes_free(crane_owned_bytes_t bytes);
 
-/* Returns static version string (e.g. "0.2.0"). */
+/* Returns static version string (e.g. "0.3.0"). */
 const char *crane_mock_version(void);
 
 /* ---- Stateless VML 2.0, VSS 1.0, RFC 9110 Accept & Wire Helpers ------- */
@@ -257,13 +257,13 @@ typedef enum {
 } crane_host_mode;
 
 typedef enum {
-    CRANE_EVENT_RENDER_COMMIT = 1,
+    CRANE_EVENT_RENDER_COMMIT = 1,       /* FYRE_WIRE_V1 RenderCommit (set_control_state carries u64 acknowledged_edit_revision) */
     CRANE_EVENT_NAVIGATION = 2,
     CRANE_EVENT_DIALOG_REQUEST = 3,
     CRANE_EVENT_CONSOLE = 4,
     CRANE_EVENT_NAVIGATION_FAILURE = 5,
     CRANE_EVENT_CONNECTION_STATE = 6,
-    CRANE_EVENT_FONT_FACE = 7
+    CRANE_EVENT_FONT_FACE = 7            /* { node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes } */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V1`. */
@@ -441,7 +441,9 @@ void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
 void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
 
-/* Input, Dialogs & Programmatic Emissions */
+/* Input, Dialogs & Programmatic Emissions
+ * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64 }),
+ * key=2, ime=3, focus=4, hover=5, custom_event=6. Selection offsets are UTF-16 code units. */
 void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t input_wire);
 void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t response_wire);
 
@@ -516,6 +518,7 @@ bool crane_mock_host_is_simulated_offline(crane_mock_host_t *host);
 void crane_mock_host_set_network_reachability(crane_mock_host_t *host, crane_bytes_t reachability_wire);
 void crane_mock_host_set_visibility(crane_mock_host_t *host, crane_tab_id tab_id, bool visible);
 void crane_mock_host_set_viewport(crane_mock_host_t *host, crane_tab_id tab_id, crane_viewport_metrics_t metrics);
+/* CSSEnv wire order: { safe_area_top: f64, safe_area_right: f64, safe_area_bottom: f64, safe_area_left: f64, keyboard_height: f64 } */
 void crane_mock_host_set_css_env(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t css_env_wire);
 void crane_mock_host_set_preferences(crane_mock_host_t *host, crane_bytes_t prefs_wire);
 void crane_mock_host_notify_layout_updated(crane_mock_host_t *host, crane_tab_id tab_id);

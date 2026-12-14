@@ -9,10 +9,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use fyre_bridge::{
-    FyreClientProfile, FyreHost, FyreInputEvent, LocalVmlMockHost, RenderOp, VSS_MEDIA_TYPE,
+use fyre_bridge::{FyreHost, FyreInputEvent, LocalVmlMockHost, RenderOp};
+use fyre_gtk::{
+    FyreEngine, FyreGtkReconciler, GtkReconcilerEvent, VSS_MEDIA_TYPE,
+    gtk_profile_detect_from_env,
 };
-use fyre_gtk::{FyreEngine, FyreGtkReconciler, GtkReconcilerEvent};
 use gtk4::{gio, glib};
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -70,7 +71,7 @@ fn main() {
         app.set_accels_for_action("app.quit", &["<Primary>q"]);
         app.set_accels_for_action("win.close", &["<Primary>w"]);
 
-        let mut host = LocalVmlMockHost::new(FyreClientProfile::detect_from_env(720, 480));
+        let mut host = LocalVmlMockHost::new(gtk_profile_detect_from_env(720, 480));
         host.register_stylesheet("/styles/starter.vss", VSS_MEDIA_TYPE, STARTER_VSS);
         host.register_static_route("/", STARTER_VML);
 

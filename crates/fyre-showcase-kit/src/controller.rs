@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreClientProfile, FyreColorScheme, FyreDiagnostic, FyreDiagnosticSeverity,
+    FyreClientProfile, FyreColorScheme, FyreCssEnv, FyreDiagnostic, FyreDiagnosticSeverity,
     FyreDialogKind, FyreDialogResponse, FyreHost, FyreInputEvent, FyreNodeId, FyrePresentationHint,
     FyreRouteResponse, FyreTabId, FyreViewportMetrics, LocalVmlMockHost, RenderOp,
-    VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE,
+    VSS_GENERIC_MEDIA_TYPE,
 };
 use fyre_gtk::{
-    FetchedResource, FyreEngine, FyreFontResourceFetcher, FyreGtkReconciler,
-    FyreImageResourceFetcher, GtkReconcilerEvent,
+    FYRE_DIALECT, FetchedResource, FyreEngine, FyreFontResourceFetcher, FyreGtkReconciler,
+    FyreImageResourceFetcher, GtkReconcilerEvent, VSS_MEDIA_TYPE, gtk_profile_gnome_wayland_dark,
+    gtk_profile_gnome_wayland_light, gtk_profile_macos_quartz, gtk_profile_mobile_linux_phosh,
 };
 
 use crate::fixtures;
@@ -244,6 +245,7 @@ impl ShowcaseController {
                 refresh_rate_hz: 60.0,
             },
         );
+        self.engine.set_css_env(self.tab_id, FyreCssEnv::default());
         let mut prof = self.engine.host().client_profile().clone();
         if prof.width != w || prof.height != h || (prof.scale - s).abs() > 1e-3 {
             prof.width = w;
@@ -262,7 +264,11 @@ impl ShowcaseController {
         let mut prof = self.engine.host().client_profile().clone();
         if prof.color_scheme != desired {
             prof.color_scheme = desired;
-            prof.theme = if dark { "adwaita-dark".to_owned() } else { "adwaita".to_owned() };
+            prof.theme = Some(if dark {
+                "adwaita-dark".to_owned()
+            } else {
+                "adwaita-light".to_owned()
+            });
             self.engine.set_client_profile(prof);
             let route = self.active_route.clone();
             self.navigate_to_route(&route);
@@ -337,7 +343,7 @@ impl ShowcaseController {
         payload.push('}');
         self.engine
             .host()
-            .invoke_capability("fyre.clipboard", "writeString", &payload)
+            .invoke_capability("fyre.clipboard", "write", &payload)
     }
 
     /// Navigates the showcase tab to any canonical route path (e.g. `"/vss"`).
@@ -444,19 +450,19 @@ impl ShowcaseController {
                 self.update_text_by_xml_id("counter-value", &format!("Count: {next}"));
             }
             "preset-gnome-dark" => {
-                self.engine.set_client_profile(FyreClientProfile::gnome_wayland_dark());
+                self.engine.set_client_profile(gtk_profile_gnome_wayland_dark());
                 self.navigate_to_route("/desktop-native");
             }
             "preset-gnome-light" => {
-                self.engine.set_client_profile(FyreClientProfile::gnome_wayland_light());
+                self.engine.set_client_profile(gtk_profile_gnome_wayland_light());
                 self.navigate_to_route("/desktop-native");
             }
             "preset-phosh" => {
-                self.engine.set_client_profile(FyreClientProfile::mobile_linux_phosh());
+                self.engine.set_client_profile(gtk_profile_mobile_linux_phosh());
                 self.navigate_to_route("/desktop-native");
             }
             "preset-macos" => {
-                self.engine.set_client_profile(FyreClientProfile::macos_quartz());
+                self.engine.set_client_profile(gtk_profile_macos_quartz());
                 self.navigate_to_route("/desktop-native");
             }
             "btn-suggested" | "btn-destructive" | "btn-flat" | "btn-pill" => {
@@ -469,7 +475,7 @@ impl ShowcaseController {
             "menu-copy" => {
                 let _ = self.engine.host().invoke_capability(
                     "fyre.clipboard",
-                    "writeString",
+                    "write",
                     r#"{"text":"https://fyre.dev/spec"}"#,
                 );
                 let clicks = self.button_clicks.fetch_add(1, Ordering::SeqCst) + 1;

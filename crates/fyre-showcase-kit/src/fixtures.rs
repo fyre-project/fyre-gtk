@@ -1,7 +1,8 @@
 //! All 16 canonical VML 2.0 (`<!doctype gtk+vml>`) showcase screens, dynamic `/desktop-native`
 //! RFC 9110 `Accept` generator, navigation detail subroutes, and offline/error fixtures.
 
-use fyre_bridge::{FYRE_DIALECT, FyreClientProfile, FyreGtkTarget, crane_mock_version};
+use fyre_bridge::{FyreClientProfile, FyreInputModality, FyreTarget, crane_mock_version};
+use fyre_gtk::FYRE_DIALECT;
 
 /// Wraps body markup in a canonical `<!doctype gtk+vml>` envelope linked to `/styles/gtk.vss`.
 fn wrap_vml(title: &str, extra_head: &str, body: &str) -> String {
@@ -57,17 +58,26 @@ pub fn route_counter(count: i64) -> String {
 /// 02. `/desktop-native` — Live Dynamic RFC 9110 `Accept: text/gtk+vml; ...` Negotiation
 #[must_use]
 pub fn route_desktop_native(profile: &FyreClientProfile, accept_header: &str) -> String {
-    let layout_mode = match profile.target {
-        FyreGtkTarget::MobileLinux => "Compact Single-Column Touch Layout (Phosh)",
-        FyreGtkTarget::MacOs => "Retina Quartz Desktop Shell (macOS GTK 4)",
-        FyreGtkTarget::Gnome => "GNOME Adaptive Split-View Desktop (Wayland)",
-        FyreGtkTarget::Linux => "Linux Desktop GTK 4 Workspace",
+    let layout_mode = match (profile.target, profile.input) {
+        (FyreTarget::Linux, FyreInputModality::Touch) => {
+            "Compact Single-Column Touch Layout (Phosh)"
+        }
+        (FyreTarget::Macos, _) => "Retina Quartz Desktop Shell (macOS GTK 4)",
+        (FyreTarget::Linux, _) => "GNOME Adaptive Split-View Desktop (Wayland)",
+        _ => "Desktop GTK 4 Workspace",
     };
     let safe_accept = escape_xml(accept_header);
-    let safe_theme = escape_xml(&profile.theme);
-    let safe_accent = escape_xml(&profile.accent_color);
+    let safe_theme = escape_xml(profile.theme.as_deref().unwrap_or("adwaita-dark"));
+    let safe_accent = escape_xml(
+        profile
+            .extra_params
+            .get("accent-color")
+            .map(String::as_str)
+            .unwrap_or("#3584e4"),
+    );
     let safe_locale = escape_xml(&profile.locale);
     let safe_os = escape_xml(&profile.os);
+    let compositor_str = profile.compositor.map_or("wayland", |c| c.as_str());
 
     wrap_vml(
         "Desktop-Native (RFC 9110 Accept)",
@@ -94,7 +104,7 @@ pub fn route_desktop_native(profile: &FyreClientProfile, accept_header: &str) ->
           </HStack>
         </Card>"#,
             profile.target.as_str(),
-            profile.compositor.as_str(),
+            compositor_str,
             profile.color_scheme.as_str(),
             profile.width,
             profile.height,
@@ -198,13 +208,13 @@ pub fn route_buttons(clicks: u32) -> String {
     )
 }
 
-/// 06. `/forms` — Interactive Forms & Two-Way Controls
+/// 06. `/forms` — Interactive Forms & Unidirectional Controls
 #[must_use]
 pub fn route_forms() -> String {
     wrap_vml(
         "Forms & Controls",
         "",
-        r##"        <Card class="hero-card" title="Interactive GTK 4 Form Controls" subtitle="All 8 ControlState schemas synced via InputEvent::EditControl">
+        r##"        <Card class="hero-card" title="Interactive GTK 4 Form Controls" subtitle="All 8 ControlState schemas synced via unidirectional InputEvent::EditControl">
           <Form>
             <VStack spacing="10">
               <TextField id="form-name" value="Ada Lovelace" placeholder="Full name" aria-label="Full Name" />
@@ -216,7 +226,7 @@ pub fn route_forms() -> String {
                   <Toggle id="form-toggle" isOn="true" />
                 </ActionRow>
               </PreferencesGroup>
-              <Checkbox id="form-checkbox" label="Accept VML 2.0 strict XML parsing" checked="true" />
+              <Checkbox id="form-checkbox" label="Accept VML 2.1 strict XML parsing" checked="true" />
               <HStack spacing="12">
                 <Slider id="form-slider" value="65" min="0" max="100" step="5" />
                 <Stepper id="form-stepper" value="4" min="0" max="20" step="1" />
@@ -225,7 +235,7 @@ pub fn route_forms() -> String {
                 <Picker id="form-picker" selection="Adwaita Dark" options="Adwaita Dark,Adwaita Light,High Contrast" />
                 <ColorPicker id="form-color" value="#3584e4" title="Accent Color" />
               </HStack>
-              <TextEditor id="form-notes" value="Multi-line GtkTextView synced bidirectionally." />
+              <TextEditor id="form-notes" value="Multi-line GtkTextView synced via unidirectional EditControl." />
               <DatePicker id="form-date" value="2026-12-13" />
             </VStack>
           </Form>
@@ -314,7 +324,7 @@ pub fn route_collections() -> String {
                   </TableRow>
                 </Table>
               </Tab>
-              <Tab id="list-tab" title="ListBox">
+              <Tab id="list-tab" title="ListView">
                 <List selectionMode="single">
                   <ActionRow title="GNOME Wayland" subtitle="Primary Linux compositor" />
                   <ActionRow title="macOS Quartz" subtitle="Native macOS GDK backend" />

@@ -1,5 +1,14 @@
 //! Remote web font registration (`FyreFontRegistry`) and asynchronous media loading
 //! (`FyreImageLoader` + `<AsyncImage>` phases) (`SPEC.md` §8.2 & §10.1–§10.2).
+//!
+//! Security hardening:
+//! - Font disk cache extensions are derived strictly from verified SFNT magic bytes via
+//!   `fyre_bridge::detect_font_container` AND validated through `fyre_bridge::sanitize_font_extension`
+//!   (allowing ONLY `ttf`, `otf`, `woff2`, `ttc` — eliminating path traversal / arbitrary file writes).
+//! - All remote font and image URLs are sanitized via `fyre_bridge::sanitize_url` under
+//!   `UrlContext::Font` / `UrlContext::Image`.
+//! - Images are dimension-sniffed (PNG, GIF, JPEG, WebP, BMP) and rejected BEFORE `gdk::Texture`
+//!   allocation whenever width or height exceeds `4,096` px (`4096×4096` cap).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -7,11 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use fyre_bridge::{
-    FyreDiagnostic, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle, FyreNodeId, diag_codes,
-    sha256_hex,
+    FontContainerKind, FyreDiagnostic, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle,
+    FyreNodeId, UrlContext, detect_font_container, diag_codes, sanitize_font_extension, sha256_hex,
 };
-
-use crate::attributes::sanitize_url;
 
 /// Hard per-font payload cap (`16 MiB` = `16,777,216` bytes, `SPEC.md` §10.1).
 pub const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
@@ -20,7 +27,7 @@ pub const MAX_IMAGE_DIMENSION_PX: u32 = 4_096;
 /// Default bounded decoded image LRU capacity.
 pub const DEFAULT_IMAGE_CACHE_ENTRIES: usize = 64;
 
-/// Payload returned by [`FyreFontResourceFetcher`].
+/// Payload returned by [`FyreFontResourceFetcher`] / [`FyreImageResourceFetcher`].
 #[derive(Debug, Clone)]
 pub struct FetchedResource {
     pub data: Vec<u8>,
@@ -55,7 +62,7 @@ pub struct RegisteredFontFace {
 
 /// Remote font registry supporting CSS Fonts Level 4 weight/slant matching, `font-display`,
 /// `16 MiB` size cap (`FYRE-FONT-001`), WOFF/WOFF2 container rejection (`FYRE-FONT-002`),
-/// disk caching, and Pango/FontConfig registration hooks (`SPEC.md` §10.1).
+/// allowlisted disk caching (`ttf`/`otf`/`ttc`), and Pango/FontConfig registration hooks (`SPEC.md` §10.1).
 pub struct FyreFontRegistry {
     faces: RwLock<Vec<RegisteredFontFace>>,
     cache_dir: RwLock<Option<PathBuf>>,
@@ -112,48 +119,85 @@ impl FyreFontRegistry {
     }
 
     /// Validates raw font bytes (enforcing 16 MiB cap, rejecting WOFF/WOFF2 with `FYRE-FONT-002`,
-    /// verifying SFNT header magic with `FYRE-FONT-001`) and registers the face.
+    /// verifying SFNT header magic with `FYRE-FONT-001`, and deriving an allowlisted disk extension)
+    /// and registers the face.
     pub fn register_font_bytes(
         &self,
         payload: &FyreFontFacePayload,
         bytes: &[u8],
         node_id: Option<FyreNodeId>,
     ) -> Result<RegisteredFontFace, FyreDiagnostic> {
+        let effective_node = node_id.or_else(|| (payload.node_id.0 != 0).then_some(payload.node_id));
         let family = payload.family.trim();
         if family.is_empty() {
-            return Err(font_err(diag_codes::FONT_LOAD, "FontFace missing non-empty family name.", node_id));
+            return Err(font_err(
+                diag_codes::FONT_LOAD,
+                "FontFace missing non-empty family name.",
+                effective_node,
+            ));
         }
         if bytes.is_empty() {
-            return Err(font_err(diag_codes::FONT_LOAD, format!("Font '{family}' payload is empty."), node_id));
+            return Err(font_err(
+                diag_codes::FONT_LOAD,
+                format!("Font '{family}' payload is empty."),
+                effective_node,
+            ));
         }
         if bytes.len() > MAX_FONT_BYTES {
             return Err(font_err(
                 diag_codes::FONT_LOAD,
-                format!("Font '{family}' exceeds 16 MiB cap ({} > {MAX_FONT_BYTES} bytes).", bytes.len()),
-                node_id,
-            ));
-        }
-
-        // Check WOFF (`wOFF`) and WOFF2 (`wOF2`) containers -> `FYRE-FONT-002` (`SPEC.md` §10.1)
-        if bytes.len() >= 4 && (&bytes[..4] == b"wOFF" || &bytes[..4] == b"wOF2") {
-            let kind = if &bytes[..4] == b"wOF2" { "WOFF2" } else { "WOFF" };
-            return Err(font_err(
-                diag_codes::FONT_WOFF_UNSUPPORTED,
                 format!(
-                    "Font '{family}' received un-decoded {kind} container bytes; serve raw SFNT (.ttf/.otf/.ttc) or decode in Crane."
+                    "Font '{family}' exceeds 16 MiB cap ({} > {MAX_FONT_BYTES} bytes).",
+                    bytes.len()
                 ),
-                node_id,
+                effective_node,
             ));
         }
 
-        // Validate SFNT container magic (`0x00010000`, `OTTO`, `true`, `ttcf`)
-        if !is_valid_sfnt(bytes) {
-            return Err(font_err(
-                diag_codes::FONT_LOAD,
-                format!("Font '{family}' is not a valid SFNT (.ttf/.otf/.ttc) font descriptor."),
-                node_id,
-            ));
+        // Inspect leading container magic bytes via `fyre_bridge::detect_font_container`.
+        let container = detect_font_container(bytes);
+        match container {
+            Some(FontContainerKind::Woff) => {
+                return Err(font_err(
+                    diag_codes::FONT_WOFF_UNSUPPORTED,
+                    format!(
+                        "Font '{family}' received un-decoded WOFF container bytes; serve raw SFNT (.ttf/.otf/.ttc) or decode in Crane."
+                    ),
+                    effective_node,
+                ));
+            }
+            Some(FontContainerKind::Woff2) => {
+                return Err(font_err(
+                    diag_codes::FONT_WOFF_UNSUPPORTED,
+                    format!(
+                        "Font '{family}' received un-decoded WOFF2 container bytes; serve raw SFNT (.ttf/.otf/.ttc) or decode in Crane."
+                    ),
+                    effective_node,
+                ));
+            }
+            Some(kind) if kind.is_raw_sfnt() && is_valid_sfnt(bytes) => {}
+            _ => {
+                return Err(font_err(
+                    diag_codes::FONT_LOAD,
+                    format!(
+                        "Font '{family}' is not a valid SFNT (.ttf/.otf/.ttc) font descriptor."
+                    ),
+                    effective_node,
+                ));
+            }
         }
+
+        // Safe allowlisted extension derived strictly from verified container magic + bridge allowlist.
+        let safe_ext = container
+            .map(FontContainerKind::extension)
+            .and_then(sanitize_font_extension)
+            .ok_or_else(|| {
+                font_err(
+                    diag_codes::FONT_LOAD,
+                    format!("Font '{family}' failed font file extension allowlist verification."),
+                    effective_node,
+                )
+            })?;
 
         // Optional disk cache + FontConfig registration hook
         let mut disk_path = None;
@@ -161,9 +205,8 @@ impl FyreFontRegistry {
             && let Some(ref dir) = *guard
             && fs::create_dir_all(dir).is_ok()
         {
-            let ext = payload.file_extension.as_deref().unwrap_or("ttf");
             let hash = sha256_hex(bytes);
-            let path = dir.join(format!("{hash}.{ext}"));
+            let path = dir.join(format!("{hash}.{safe_ext}"));
             if fs::write(&path, bytes).is_ok() {
                 if let Ok(hook_guard) = self.fontconfig_hook.read()
                     && let Some(ref hook) = *hook_guard
@@ -172,7 +215,7 @@ impl FyreFontRegistry {
                     return Err(font_err(
                         diag_codes::FONT_LOAD,
                         format!("FontConfig hook failed for '{family}': {err}"),
-                        node_id,
+                        effective_node,
                     ));
                 }
                 disk_path = Some(path);
@@ -193,26 +236,46 @@ impl FyreFontRegistry {
         Ok(face)
     }
 
-    /// Loads and registers a remote [`FyreFontFacePayload`] via the injected [`FyreFontResourceFetcher`].
+    /// Validates an explicit external font file extension strictly against `fyre_bridge::sanitize_font_extension`.
+    pub fn validate_extension(ext: &str) -> Result<&'static str, FyreDiagnostic> {
+        sanitize_font_extension(ext).ok_or_else(|| {
+            FyreDiagnostic::warning(
+                diag_codes::FONT_LOAD,
+                format!("Rejected unsafe font file extension '{ext}' (allowed: ttf, otf, woff2, ttc)."),
+            )
+        })
+    }
+
+    /// Loads and registers a [`FyreFontFacePayload`]: prefers inline binary `font_bytes` delivered
+    /// by `CRANE_EVENT_FONT_FACE` (`v0.3.0`), otherwise validates `src_url` via `UrlContext::Font`
+    /// and loads through the injected [`FyreFontResourceFetcher`].
     pub fn load_font_face(
         &self,
         payload: &FyreFontFacePayload,
         node_id: Option<FyreNodeId>,
     ) -> Result<RegisteredFontFace, FyreDiagnostic> {
-        let Some(ref url) = payload.source_url else {
+        let effective_node = node_id.or_else(|| (payload.node_id.0 != 0).then_some(payload.node_id));
+
+        // 1. Prefer inline binary font_bytes delivered directly by Crane (`CRANE_EVENT_FONT_FACE`).
+        if let Some(ref raw_bytes) = payload.font_bytes {
+            return self.register_font_bytes(payload, raw_bytes, effective_node);
+        }
+
+        // 2. Otherwise fetch remotely using strictly sanitized `UrlContext::Font`.
+        let Some(ref url) = payload.src_url else {
             return Err(font_err(
                 diag_codes::FONT_LOAD,
-                format!("FontFace '{}' has no source URL.", payload.family),
-                node_id,
+                format!("FontFace '{}' has neither font_bytes nor src_url.", payload.family),
+                effective_node,
             ));
         };
-        if let Err(err) = sanitize_url(url, true) {
-            return Err(font_err(
+        let clean_url = fyre_bridge::sanitize_url(url, UrlContext::Font).map_err(|err| {
+            font_err(
                 diag_codes::FONT_LOAD,
                 format!("Invalid FontFace URL '{url}': {err}"),
-                node_id,
-            ));
-        }
+                effective_node,
+            )
+        })?;
         let fetcher = self
             .fetcher
             .read()
@@ -221,14 +284,20 @@ impl FyreFontRegistry {
             .ok_or_else(|| {
                 font_err(
                     diag_codes::FONT_LOAD,
-                    format!("No FyreFontResourceFetcher configured to load '{url}'."),
-                    node_id,
+                    format!("No FyreFontResourceFetcher configured to load '{clean_url}'."),
+                    effective_node,
                 )
             })?;
-        let fetched = fetcher.fetch_font_data(url, MAX_FONT_BYTES).map_err(|e| {
-            font_err(diag_codes::FONT_LOAD, format!("Failed fetching font '{url}': {e}"), node_id)
-        })?;
-        self.register_font_bytes(payload, &fetched.data, node_id)
+        let fetched = fetcher
+            .fetch_font_data(&clean_url, MAX_FONT_BYTES)
+            .map_err(|e| {
+                font_err(
+                    diag_codes::FONT_LOAD,
+                    format!("Failed fetching font '{clean_url}': {e}"),
+                    effective_node,
+                )
+            })?;
+        self.register_font_bytes(payload, &fetched.data, effective_node)
     }
 
     /// CSS Fonts Level 4 font face matching (case-insensitive family, weight distance, slant match).
@@ -281,7 +350,11 @@ pub fn is_valid_sfnt(bytes: &[u8]) -> bool {
     )
 }
 
-fn font_err(code: &str, message: impl Into<String>, node_id: Option<FyreNodeId>) -> FyreDiagnostic {
+fn font_err(
+    code: &str,
+    message: impl Into<String>,
+    node_id: Option<FyreNodeId>,
+) -> FyreDiagnostic {
     let mut d = FyreDiagnostic::warning(code, message);
     if let Some(id) = node_id {
         d = d.with_node(id);
@@ -311,8 +384,8 @@ pub enum AsyncImagePhase {
     Failure(String),
 }
 
-/// Bounded in-memory LRU image loader with 4,096 px downsampling guard, off-UI-thread async
-/// fetch/decode, & `gdk::Texture` bridge.
+/// Bounded in-memory LRU image loader with pre-decode `4,096 × 4,096` decompression-bomb guard,
+/// off-UI-thread async fetch/decode, & `gdk::Texture` bridge.
 pub struct FyreImageLoader {
     capacity: usize,
     max_dimension_px: u32,
@@ -404,7 +477,8 @@ impl FyreImageLoader {
         }
     }
 
-    /// Returns a cached pre-decoded `gdk::Texture` for `url`, decoding once if cached bytes exist.
+    /// Returns a cached pre-decoded `gdk::Texture` for `url`, verifying `<= max_dimension_px`
+    /// BEFORE invoking `gdk::Texture::from_bytes`.
     #[must_use]
     pub fn cached_gdk_texture(&self, url: &str, bytes: &[u8]) -> Option<gtk4::gdk::Texture> {
         if let Ok(texs) = self.textures.lock()
@@ -412,7 +486,7 @@ impl FyreImageLoader {
         {
             return Some(hit.clone());
         }
-        let tex = Self::decode_gdk_texture(bytes)?;
+        let tex = Self::decode_gdk_texture_bounded(bytes, self.max_dimension_px)?;
         if let Ok(mut texs) = self.textures.lock() {
             texs.insert(url.to_owned(), tex.clone());
         }
@@ -420,8 +494,8 @@ impl FyreImageLoader {
     }
 
     /// Non-blocking image phase lookup for live GUI rendering: returns `Success` immediately on
-    /// cache hit, or spawns a background worker thread to fetch & decode the `gdk::Texture` off
-    /// the GTK main thread and schedules `on_ready` on the main loop once finished.
+    /// cache hit, or spawns a background worker thread to fetch, pre-decode bounds-check
+    /// (`<= 4096×4096`), and decode the `gdk::Texture` off the GTK main thread.
     pub fn load_phase_async(
         self: &Arc<Self>,
         url: &str,
@@ -429,7 +503,7 @@ impl FyreImageLoader {
         diags: &mut Vec<FyreDiagnostic>,
         on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) -> AsyncImagePhase {
-        let clean_url = match sanitize_url(url, true) {
+        let clean_url = match fyre_bridge::sanitize_url(url, UrlContext::Image) {
             Ok(u) => u,
             Err(err) => {
                 let mut d = FyreDiagnostic::warning(
@@ -440,7 +514,7 @@ impl FyreImageLoader {
                     d = d.with_node(id);
                 }
                 diags.push(d);
-                return AsyncImagePhase::Failure(err);
+                return AsyncImagePhase::Failure(err.to_string());
             }
         };
 
@@ -473,24 +547,31 @@ impl FyreImageLoader {
         let url_owned = clean_url;
         std::thread::spawn(move || {
             match fetcher.fetch_image_data(&url_owned, MAX_FONT_BYTES) {
-                Ok(res) => {
-                    let (w, h) = sniff_image_dimensions(&res.data).unwrap_or((128, 128));
-                    let (clamped_w, clamped_h) = clamp_dimensions(w, h, loader.max_dimension_px);
-                    // Pre-decode GdkTexture off the GTK UI thread when possible
-                    if let Some(tex) = Self::decode_gdk_texture(&res.data)
-                        && let Ok(mut texs) = loader.textures.lock()
-                    {
-                        texs.insert(url_owned.clone(), tex);
+                Ok(res) => match validate_image_bounds(&res.data, loader.max_dimension_px) {
+                    Ok((w, h)) => {
+                        let (clamped_w, clamped_h) = clamp_dimensions(w, h, loader.max_dimension_px);
+                        // Pre-decode GdkTexture off the GTK UI thread ONLY after bounds pass!
+                        if let Some(tex) =
+                            Self::decode_gdk_texture_bounded(&res.data, loader.max_dimension_px)
+                            && let Ok(mut texs) = loader.textures.lock()
+                        {
+                            texs.insert(url_owned.clone(), tex);
+                        }
+                        let img = CachedImage {
+                            url: url_owned.clone(),
+                            bytes: res.data,
+                            width: clamped_w,
+                            height: clamped_h,
+                            mime_type: res.mime_type,
+                        };
+                        loader.insert_cached(img);
                     }
-                    let img = CachedImage {
-                        url: url_owned.clone(),
-                        bytes: res.data,
-                        width: clamped_w,
-                        height: clamped_h,
-                        mime_type: res.mime_type,
-                    };
-                    loader.insert_cached(img);
-                }
+                    Err(reason) => {
+                        if let Ok(mut fails) = loader.failures.lock() {
+                            fails.insert(url_owned.clone(), reason);
+                        }
+                    }
+                },
                 Err(err) => {
                     if let Ok(mut fails) = loader.failures.lock() {
                         fails.insert(url_owned.clone(), err);
@@ -508,14 +589,15 @@ impl FyreImageLoader {
         AsyncImagePhase::Empty
     }
 
-    /// Loads `url` through `SafeAttributes` URL validation, LRU cache, and `FyreImageResourceFetcher`.
+    /// Loads `url` through `UrlContext::Image` validation, pre-decode `4,096 × 4,096` bounds guard,
+    /// LRU cache, and `FyreImageResourceFetcher`.
     pub fn load_phase(
         &self,
         url: &str,
         node_id: Option<FyreNodeId>,
         diags: &mut Vec<FyreDiagnostic>,
     ) -> AsyncImagePhase {
-        let clean_url = match sanitize_url(url, true) {
+        let clean_url = match fyre_bridge::sanitize_url(url, UrlContext::Image) {
             Ok(u) => u,
             Err(err) => {
                 let mut d = FyreDiagnostic::warning(
@@ -526,7 +608,7 @@ impl FyreImageLoader {
                     d = d.with_node(id);
                 }
                 diags.push(d);
-                return AsyncImagePhase::Failure(err);
+                return AsyncImagePhase::Failure(err.to_string());
             }
         };
 
@@ -541,45 +623,173 @@ impl FyreImageLoader {
         };
 
         match fetcher.fetch_image_data(&clean_url, MAX_FONT_BYTES) {
-            Ok(res) => {
-                let (w, h) = sniff_image_dimensions(&res.data).unwrap_or((128, 128));
-                let (clamped_w, clamped_h) = clamp_dimensions(w, h, self.max_dimension_px);
-                let img = CachedImage {
-                    url: clean_url,
-                    bytes: res.data,
-                    width: clamped_w,
-                    height: clamped_h,
-                    mime_type: res.mime_type,
-                };
-                self.insert_cached(img.clone());
-                AsyncImagePhase::Success(img)
-            }
+            Ok(res) => match validate_image_bounds(&res.data, self.max_dimension_px) {
+                Ok((w, h)) => {
+                    let (clamped_w, clamped_h) = clamp_dimensions(w, h, self.max_dimension_px);
+                    let img = CachedImage {
+                        url: clean_url,
+                        bytes: res.data,
+                        width: clamped_w,
+                        height: clamped_h,
+                        mime_type: res.mime_type,
+                    };
+                    self.insert_cached(img.clone());
+                    AsyncImagePhase::Success(img)
+                }
+                Err(reason) => {
+                    let mut d = FyreDiagnostic::warning(
+                        diag_codes::ATTR_SANITIZED,
+                        format!("Rejected oversized image '{clean_url}': {reason}"),
+                    );
+                    if let Some(id) = node_id {
+                        d = d.with_node(id);
+                    }
+                    diags.push(d);
+                    AsyncImagePhase::Failure(reason)
+                }
+            },
             Err(err) => AsyncImagePhase::Failure(err),
         }
     }
 
-    /// Converts cached image bytes into a live `gtk4::gdk::Texture` when GTK is initialized.
+    /// Converts image bytes into a live `gtk4::gdk::Texture` strictly enforcing the `4096×4096`
+    /// pre-decode bounds guard BEFORE invoking GTK's decoder.
     #[must_use]
     pub fn decode_gdk_texture(bytes: &[u8]) -> Option<gtk4::gdk::Texture> {
+        Self::decode_gdk_texture_bounded(bytes, MAX_IMAGE_DIMENSION_PX)
+    }
+
+    #[must_use]
+    pub fn decode_gdk_texture_bounded(
+        bytes: &[u8],
+        max_dimension_px: u32,
+    ) -> Option<gtk4::gdk::Texture> {
+        if validate_image_bounds(bytes, max_dimension_px).is_err() {
+            return None;
+        }
         let glib_bytes = gtk4::glib::Bytes::from(bytes);
         gtk4::gdk::Texture::from_bytes(&glib_bytes).ok()
     }
 }
 
-/// Sniffs PNG / GIF header dimensions before full bitmap decode to guard against image bombs.
+/// Validates compressed payload size (`<= 16 MiB`) and header dimensions (`1..=max_dimension_px`
+/// per axis and `width * height <= max_dimension_px^2`) BEFORE full bitmap allocation.
+pub fn validate_image_bounds(bytes: &[u8], max_dimension_px: u32) -> Result<(u32, u32), String> {
+    if bytes.is_empty() {
+        return Err("image payload is empty".to_owned());
+    }
+    if bytes.len() > MAX_FONT_BYTES {
+        return Err(format!(
+            "image payload exceeds 16 MiB cap ({} > {MAX_FONT_BYTES} bytes)",
+            bytes.len()
+        ));
+    }
+    if let Some((w, h)) = sniff_image_dimensions(bytes) {
+        if w == 0 || h == 0 {
+            return Err("image has zero width or height".to_owned());
+        }
+        let max_area = u64::from(max_dimension_px) * u64::from(max_dimension_px);
+        let area = u64::from(w) * u64::from(h);
+        if w > max_dimension_px || h > max_dimension_px || area > max_area {
+            return Err(format!(
+                "image dimensions {w}x{h} exceed {max_dimension_px}x{max_dimension_px} pre-decode safety cap"
+            ));
+        }
+        return Ok((w, h));
+    }
+    Ok((128, 128))
+}
+
+/// Sniffs PNG / GIF / JPEG / WebP / BMP header dimensions BEFORE full bitmap decode to guard
+/// against decompression bombs (`SPEC.md` §10.2).
 #[must_use]
 pub fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    // PNG signature + IHDR
+    // 1. PNG signature + IHDR
     if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         return Some((w, h));
     }
-    // GIF87a / GIF89a
+    // 2. GIF87a / GIF89a
     if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
         let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
         let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
         return Some((w, h));
+    }
+    // 3. BMP (BITMAPINFOHEADER)
+    if bytes.len() >= 26 && &bytes[..2] == b"BM" {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return Some((w, h));
+    }
+    // 4. WebP (`RIFF....WEBP`)
+    if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" => {
+                let w = (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16))
+                    + 1;
+                let h = (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16))
+                    + 1;
+                return Some((w, h));
+            }
+            b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                return Some((w, h));
+            }
+            b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A] => {
+                let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+                let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+                return Some((w, h));
+            }
+            _ => {}
+        }
+    }
+    // 5. JPEG SOF0..SOF15 scan (excluding DHT/DAC/RST markers)
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 3 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if matches!(marker, 0x01 | 0xD0..=0xD7) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) && seg_len >= 7
+            {
+                let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                return Some((w, h));
+            }
+            i += seg_len;
+        }
     }
     None
 }

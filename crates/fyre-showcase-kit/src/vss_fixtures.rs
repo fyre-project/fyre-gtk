@@ -39,7 +39,7 @@ pub const GTK_VSS: &str = r#"/* Fyre GTK 4 + Libadwaita Dialect Stylesheet (text
 @import url("/styles/tokens.vss") layer(tokens);
 
 @layer base {
-  body {
+  :root {
     padding(16);
     color(var(--fyre-text-primary));
   }

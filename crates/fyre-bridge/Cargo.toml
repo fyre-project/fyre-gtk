@@ -1,9 +1,0 @@
-[package]
-name = "fyre-bridge"
-description = "Layer 1 Fyre VML 2.0 (text/gtk+vml) and VSS 1.0 (text/gtk+vss) bridge over crane-mock v0.2.0 with zero external crate dependencies"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-authors.workspace = true
-
-[dependencies]
